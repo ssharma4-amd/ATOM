@@ -31,14 +31,19 @@ GEMMs (the KDA projections and the LM head stay BF16 in the checkpoint) and FP8 
 
 | Concurrency | Output tok/s | Mean TPOT (ms) | Mean TTFT (ms) |
 |---|---|---|---|
-| 1 | 75.2 | 13.13 | 188 |
-| 2 | 142.6 | 13.82 | 220 |
-| 4 | 250.7 | 15.67 | 308 |
-| 8 | 416.0 | 18.49 | 783 |
-| 16 | 645.3 | 23.13 | 1722 |
-| 32 | 953.3 | 30.38 | 3285 |
-| 64 | 1344.0 | 42.32 | 5462 |
+| 1 | 80.4 | 12.27 | 186 |
+| 2 | 146.5 | 13.43 | 241 |
+| 4 | 256.2 | 15.31 | 330 |
+| 8 | 431.5 | 18.02 | 554 |
+| 16 | 670.9 | 22.19 | 1712 |
+| 32 | 994.4 | 29.04 | 3235 |
+| 64 | 1380.1 | 41.16 | 5377 |
 
-With the IQ2R rows alone (default BF16 and FP8 GEMM kernels) the same sweep gave 69.3, 128.3, 227.9,
-393.5, 605.6, 945.3 and 1327.5 tok/s. Before the GEMM rows, a decode step at concurrency 1 (15.0 ms)
+This includes the low-rank KDA output gate (`ATOM_GLM5_KDA_FOLD_GATE=0`, the default: +3.2% at concurrency 1
+over the folded gate; gsm8k 3-shot 0.9644 / 0.9651 vs 0.9598 / 0.9598 folded) and aiter's fused-shard
+decode down and M1 decode path for wide ranks.
+
+Earlier on the way there: with the IQ2R rows alone (default BF16 and FP8 GEMM kernels) the same sweep gave
+69.3, 128.3, 227.9, 393.5, 605.6, 945.3 and 1327.5 tok/s; with the GEMM rows 75.2, 142.6, 250.7, 416.0,
+645.3, 953.3 and 1344.0. Before the GEMM rows, a decode step at concurrency 1 (15.0 ms)
 spent 20% in the IQ2R MoE, 35% in BF16 GEMMs and 11% in FP8 block-scale GEMMs.
