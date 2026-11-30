@@ -150,7 +150,8 @@ class Glm5NextKDAAttentionVllm(KimiKDAAttentionVllm, Glm5NextKDAAttention):
     custom op that keeps the stateful recurrence out of the traced graph. That
     is all in `KimiKDAAttentionVllm`, and it applies unchanged because
     `Glm5NextKDAAttention` IS a `KimiKDAAttention` -- the two differ only in how
-    the output gate is factorised, which the native layer folds at load.
+    the output gate is factorised, which the native layer handles at load and in
+    `_out_gate`.
 
     Declaring only the cache spec (state shape/dtype/backend) is not enough and
     fails silently: the layer would still take ATOM's native forward path, read

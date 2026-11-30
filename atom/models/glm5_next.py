@@ -37,12 +37,14 @@ Three decisions worth knowing about, each exact rather than approximate:
    (``NoPositionalRotaryEmbedding``). See ``_ROPE_PAD`` below for why a
    zero-WIDTH slice does not work.
 
-3. **The KDA output gate is folded at load.** GLM's gate is low-rank
-   (``g_b_proj @ g_a_proj``) where Kimi-K3's is a single ``g_proj``. Both are
-   linear with nothing in between, so the product is materialised once after
-   load and written into the fused ``in_proj``'s ``g`` shard. That makes
+3. **The KDA output gate stays low-rank.** GLM's gate is low-rank
+   (``g_b_proj @ g_a_proj``, rank 128) where Kimi-K3's is a single ``g_proj``.
+   ``g_a_proj``'s 128 rows take the ``g`` shard of the fused ``in_proj`` and
+   ``g_b_proj`` turns them into the gate (``KimiKDAAttention._out_gate``), so
    ``KimiKDAAttention`` -- and all of its state-cache, TP and CUDA-graph
-   integration -- reusable unchanged.
+   integration -- is reused, and a decode step reads 3 MiB of gate weights per
+   KDA layer rather than a folded 64 MiB block (``ATOM_GLM5_KDA_FOLD_GATE=1``
+   still folds the product into ``in_proj`` at load).
 
 The checkpoint's layer 45 is wired separately as the reusable NextN draft block
 in ``glm5_next_mtp.py``. Multimodal input remains outside this text-only path,
@@ -529,7 +531,7 @@ class Glm5NextMoE(nn.Module):
 
 
 class Glm5NextKDAAttention(KimiKDAAttention):
-    """Kimi-K3 KDA with GLM's low-rank output gate folded into ``in_proj``.
+    """Kimi-K3 KDA with GLM's low-rank output gate.
 
     Structurally the two are the same layer -- same separate ``q/k/v_conv1d``,
     per-head ``A_log``, per-channel ``dt_bias``, low-rank forget gate, and the
@@ -537,10 +539,12 @@ class Glm5NextKDAAttention(KimiKDAAttention):
     Kimi projects it in one step (``g_proj``), GLM factorises it
     (``g_b_proj @ g_a_proj``, rank 128).
 
-    Both are linear with no nonlinearity between, so materialising the product
-    once after load is exact, and lets the parent's fused single-GEMM forward,
-    recurrent state cache, TP sharding and CUDA-graph handling all apply
-    unchanged.
+    ``g_a_proj`` (replicated) becomes the fused ``in_proj``'s gate columns and
+    ``g_b_proj`` (column-parallel) maps them to this rank's gate in
+    ``_out_gate``, so the parent's fused single-GEMM forward, recurrent state
+    cache, TP sharding and CUDA-graph handling apply unchanged. With
+    ``ATOM_GLM5_KDA_FOLD_GATE`` the product is folded into ``in_proj`` at load
+    instead (exact up to rounding; a dense 8192 x 4096 gate block).
     """
 
     def __init__(self, atom_config: Config, quant_config, prefix: str = "") -> None:
@@ -572,6 +576,9 @@ class Glm5NextKDAAttention(KimiKDAAttention):
             quant_config=None,
             prefix=f"{prefix}.g_b_proj",
         )
+        self.fold_gate = envs.ATOM_GLM5_KDA_FOLD_GATE
+        if not self.fold_gate:
+            self.out_gate_rows = self.head_dim  # g_a_proj's rank
 
     def process_weights_after_loading(self) -> None:
         if getattr(self, "_in_proj_fused", False):
@@ -589,22 +596,45 @@ class Glm5NextKDAAttention(KimiKDAAttention):
                     "Incomplete GLM-5.3 KDA input projection: missing "
                     f"checkpoint shards {sorted(missing)} from q/k/v"
                 )
-        # in_proj is [q | k | v | g]; the checkpoint only supplied q/k/v, so
-        # write the folded gate into the g shard before the parent appends its
-        # b_proj / f_a_proj tails.
-        g = (self.g_b_proj.weight.data.float() @ self.g_a_proj.weight.data.float()).to(
-            self.in_proj.weight.dtype
-        )
+        # in_proj is [q | k | v | g]; the checkpoint only supplied q/k/v. Its
+        # g shard becomes g_a_proj's rows (or, folding, g_b @ g_a) before the
+        # parent appends its b_proj / f_a_proj tails.
         lp = self.local_proj_size
-        assert g.shape == (
-            lp,
-            self.hidden_size,
-        ), f"folded KDA gate has shape {tuple(g.shape)}, expected {(lp, self.hidden_size)}"
-        self.in_proj.weight.data[3 * lp : 4 * lp].copy_(g)
-        # Release the factors; they are never used again.
-        for m in (self.g_a_proj, self.g_b_proj):
+        if self.fold_gate:
+            g = (
+                self.g_b_proj.weight.data.float() @ self.g_a_proj.weight.data.float()
+            ).to(self.in_proj.weight.dtype)
+            assert g.shape == (lp, self.hidden_size), (
+                f"folded KDA gate has shape {tuple(g.shape)}, "
+                f"expected {(lp, self.hidden_size)}"
+            )
+            self.in_proj.weight.data[3 * lp : 4 * lp].copy_(g)
+            released = (self.g_a_proj, self.g_b_proj)
+        else:
+            g_a = self.g_a_proj.weight.data.to(self.in_proj.weight.dtype)
+            assert g_a.shape == (self.out_gate_rows, self.hidden_size), (
+                f"KDA g_a_proj has shape {tuple(g_a.shape)}, "
+                f"expected {(self.out_gate_rows, self.hidden_size)}"
+            )
+            self.in_proj.weight = nn.Parameter(
+                torch.cat((self.in_proj.weight.data[: 3 * lp], g_a)).contiguous(),
+                requires_grad=False,
+            )
+            released = (self.g_a_proj,)
+        # Release what in_proj now holds; it is never used again.
+        for m in released:
             m.weight.data = m.weight.data.new_empty(0)
         super().process_weights_after_loading()
+
+    def _out_gate(self, gate_columns: torch.Tensor) -> torch.Tensor:
+        if self.fold_gate:
+            return gate_columns
+        # A fresh buffer: the GEMM rejects the fused output's row stride (see
+        # f_a in KimiKDAAttention).
+        rank = torch.empty(
+            gate_columns.shape, dtype=gate_columns.dtype, device=gate_columns.device
+        )
+        return self.g_b_proj(rank.copy_(gate_columns))
 
 
 class Glm5NextIndexer(Indexer):

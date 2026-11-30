@@ -1032,6 +1032,10 @@ class KimiKDAAttention(nn.Module):
         self.num_local_heads = self.num_heads // self.tp_size
         self.proj_size = self.num_heads * self.head_dim
         self.local_proj_size = self.num_local_heads * self.head_dim
+        # Columns of the fused in_proj output that hold the output gate, which
+        # _out_gate turns into the gate (a subclass may keep a low-rank factor
+        # there instead of the gate itself).
+        self.out_gate_rows = self.local_proj_size
         self.conv_kernel_size = config.linear_conv_kernel_dim
         self.prefix = prefix
         self.layer_num = _extract_layer_idx(prefix)
@@ -1228,6 +1232,11 @@ class KimiKDAAttention(nn.Module):
         ).contiguous()
         self._in_proj_fused = True
 
+    def _out_gate(self, gate_columns: torch.Tensor) -> torch.Tensor:
+        """The KDA output gate [T, local_proj_size] from its columns of the
+        fused in_proj output (here the gate itself)."""
+        return gate_columns
+
     def _run_kda(
         self,
         q: torch.Tensor,
@@ -1327,10 +1336,11 @@ class KimiKDAAttention(nn.Module):
         # transpose (channel-last: stride(0)==1), and causal_conv1d_update only
         # requires x.stride(1)==1 (feature-contiguous, which the slice preserves).
         mixed_qkv = fused_in[..., : 3 * lp]
-        out_gate = fused_in[..., 3 * lp : 4 * lp]
+        gate_end = 3 * lp + self.out_gate_rows
+        out_gate = self._out_gate(fused_in[..., 3 * lp : gate_end])
         # beta is widened to fp32 inside _run_kda (see the note there): the KDA
         # delta-rule write strength must stay fp32 for accuracy.
-        beta = fused_in[..., 4 * lp : 4 * lp + nlh].unsqueeze(0)
+        beta = fused_in[..., gate_end : gate_end + nlh].unsqueeze(0)
         # f_a feeds a second GEMM (f_b_proj) and is a column slice of the fused
         # output, so it needs a unit row stride rather than the fused N_fused one.
         # Under a per-token FP8 f_b_proj that copy would be followed by a quant
@@ -1338,7 +1348,7 @@ class KimiKDAAttention(nn.Module):
         # quant in one kernel, so only the quantized result is ever written.
         # Otherwise the plain contiguous copy runs and f_b_proj quantizes (or
         # not) exactly as before.
-        f_a_view = fused_in[..., 4 * lp + nlh : 4 * lp + nlh + hd]
+        f_a_view = fused_in[..., gate_end + nlh : gate_end + nlh + hd]
         if self.fuse_f_a_quant:
             from atom.model_ops.kimi_k3 import strided_per_token_quant
 

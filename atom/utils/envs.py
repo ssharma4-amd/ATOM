@@ -594,6 +594,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_GLM5_DISABLE_FUSED_MHC": lambda: (
         os.getenv("ATOM_GLM5_DISABLE_FUSED_MHC", "0") == "1"
     ),
+    # GLM-5.3-Flash KDA: fold the low-rank output gate (g_b @ g_a) into a dense
+    # in_proj block at load, as before, instead of applying g_b to in_proj's
+    # rank-128 gate columns (64 MiB more weight read per KDA layer and step).
+    "ATOM_GLM5_KDA_FOLD_GATE": lambda: (
+        os.getenv("ATOM_GLM5_KDA_FOLD_GATE", "0") == "1"
+    ),
     # Run MXFP4 routed experts on MXFP8 activations (A8W4) instead of FP4 ones.
     "ATOM_GLM5_MXFP4_FP8_ACT": lambda: (
         os.getenv("ATOM_GLM5_MXFP4_FP8_ACT", "0") == "1"
