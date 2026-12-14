@@ -912,7 +912,11 @@ _IQ2R_GLM53_WORKSPACES: dict[tuple[torch.device, int, int], object] = {}
 _IQ2R_GLM53_TILE_N = 128
 # Codebook entries of each packed GLM-5.3 IQ2R-v2 layout: v3 is the
 # 1,024-entry (10-bit index) variant of the same format.
-_IQ2R_GLM53_LAYOUTS = {"glm53-packed-v2": 512, "glm53-packed-v3": 1024}
+_IQ2R_GLM53_LAYOUTS = {
+    "glm53-packed-v2": 512,
+    "glm53-packed-v3": 1024,
+    "glm53-packed-v5": 64,
+}
 
 
 class Iq2rMoEMethod(FusedMoEMethodBase):
@@ -978,25 +982,43 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
         self.intermediate_size = intermediate_size_per_partition
         gate_n = 2 * intermediate_size_per_partition
         entries = self.codebook_entries
-        down_metadata = IQ2RMetadata(
-            logical_n=hidden_size,
-            logical_k=intermediate_size_per_partition,
-            codebook_entries=entries,
-        )
-        shapes = {
-            "w13_weight": iq2r_glm53_gate_bytes(gate_n, entries),
-            "w13_weight_scale": iq2r_glm53_v2_aux_bytes(
-                gate_n, hidden_size, self.classes, gate=True, codebook_entries=entries
-            ),
-            "w2_weight": down_metadata.data_bytes,
-            "w2_weight_scale": iq2r_glm53_v2_aux_bytes(
-                hidden_size,
-                intermediate_size_per_partition,
-                self.classes,
-                gate=False,
+        if entries == 64:
+            from aiter.ops.iq2r_v5 import (
+                iq2r_v5_aux_bytes,
+                iq2r_v5_down_bytes,
+                iq2r_v5_gate_bytes,
+            )
+
+            shapes = {
+                "w13_weight": iq2r_v5_gate_bytes(gate_n, hidden_size),
+                "w13_weight_scale": iq2r_v5_aux_bytes(gate_n, hidden_size, gate=True),
+                "w2_weight": iq2r_v5_down_bytes(
+                    hidden_size, intermediate_size_per_partition
+                ),
+                "w2_weight_scale": iq2r_v5_aux_bytes(
+                    hidden_size, intermediate_size_per_partition, gate=False
+                ),
+            }
+        else:
+            down_metadata = IQ2RMetadata(
+                logical_n=hidden_size,
+                logical_k=intermediate_size_per_partition,
                 codebook_entries=entries,
-            ),
-        }
+            )
+            shapes = {
+                "w13_weight": iq2r_glm53_gate_bytes(gate_n, entries),
+                "w13_weight_scale": iq2r_glm53_v2_aux_bytes(
+                    gate_n, hidden_size, self.classes, gate=True, codebook_entries=entries
+                ),
+                "w2_weight": down_metadata.data_bytes,
+                "w2_weight_scale": iq2r_glm53_v2_aux_bytes(
+                    hidden_size,
+                    intermediate_size_per_partition,
+                    self.classes,
+                    gate=False,
+                    codebook_entries=entries,
+                ),
+            }
         tensors = {
             name: torch.empty((num_experts, nbytes), dtype=torch.uint8)
             for name, nbytes in shapes.items()
@@ -1043,6 +1065,52 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
         shard = self.intermediate_size
         full = shard * self.tp_size
         entries = self.codebook_entries
+        if entries == 64:
+            from aiter.ops.iq2r_v5 import (
+                IQ2R_V5_CODEBOOK_BYTES,
+                IQ2R_V5_QUAD_TILE_BYTES,
+                IQ2R_V5_TRIPLET_TILE_BYTES,
+            )
+
+            e = weight.shape[0]
+            if name == "w13_weight":
+                quads = (2 * full) // 64
+                q_per = quads // self.tp_size
+                q0, q1 = self.tp_rank * q_per, (self.tp_rank + 1) * q_per
+                kt = self.hidden_size // 128
+                return (
+                    weight.reshape(e, quads, kt * IQ2R_V5_QUAD_TILE_BYTES)[:, q0:q1]
+                    .reshape(e, -1)
+                    .contiguous()
+                )
+            if name == "w13_weight_scale":
+                quads = (2 * full) // 64
+                q_per = quads // self.tp_size
+                q0, q1 = self.tp_rank * q_per, (self.tp_rank + 1) * q_per
+                copies = weight[:, :IQ2R_V5_CODEBOOK_BYTES]
+                d_tab = weight[:, IQ2R_V5_CODEBOOK_BYTES:-8].reshape(
+                    e, quads, (self.hidden_size // 256) * 64
+                )[:, q0:q1].reshape(e, -1)
+                return torch.cat((copies, d_tab, weight[:, -8:]), dim=1).contiguous()
+            if name == "w2_weight":
+                triplets = self.hidden_size // 48
+                kt = full // 128
+                kt_per = kt // self.tp_size
+                k0, k1 = self.tp_rank * kt_per, (self.tp_rank + 1) * kt_per
+                return (
+                    weight.reshape(e, triplets, kt, IQ2R_V5_TRIPLET_TILE_BYTES)[:, :, k0:k1]
+                    .reshape(e, -1)
+                    .contiguous()
+                )
+            triplets = self.hidden_size // 48
+            cols = full // 256
+            c_per = cols // self.tp_size
+            c0, c1 = self.tp_rank * c_per, (self.tp_rank + 1) * c_per
+            copies = weight[:, :IQ2R_V5_CODEBOOK_BYTES]
+            d_tab = weight[:, IQ2R_V5_CODEBOOK_BYTES:-8].reshape(
+                e, triplets, cols, 64
+            )[:, :, c0:c1].reshape(e, -1)
+            return torch.cat((copies, d_tab, weight[:, -8:]), dim=1).contiguous()
         if name == "w13_weight":
             return iq2r_glm53_slice_gate(
                 weight, 2 * shard * self.tp_rank, 2 * shard, entries
@@ -1076,7 +1144,7 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
         # load_weight checked every shape. Most kernels form codebook copies
         # 1-3 from copy 0 (the first entries x 8 bytes), exact only for bytes
         # 0x08..0x78; `--load_dummy` writes no codebooks.
-        if not get_current_atom_config().load_dummy:
+        if not get_current_atom_config().load_dummy and self.codebook_entries != 64:
             book_bytes = self.codebook_entries * 8
             for aux in (layer.w13_weight_scale, layer.w2_weight_scale):
                 iq2r_v2_check_codebook(aux[:, :book_bytes].view(torch.float8_e4m3fn))
