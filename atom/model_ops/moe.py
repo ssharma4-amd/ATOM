@@ -1188,6 +1188,24 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
 
         layer.iq2r_shared = iq2r_glm53_pack_shared(gate, up, down)
 
+    def attach_shared_expert_block_fp8(
+        self,
+        layer: torch.nn.Module,
+        gate_fp8: torch.Tensor,
+        gate_scale: torch.Tensor,
+        up_fp8: torch.Tensor,
+        up_scale: torch.Tensor,
+        down_fp8: torch.Tensor,
+        down_scale: torch.Tensor,
+    ) -> None:
+        """Pack this rank's shared expert directly from 128x128 block-FP8 weights
+        without dequantize/re-quantize."""
+        from aiter.iq2r_glm53 import iq2r_glm53_pack_shared_block_fp8
+
+        layer.iq2r_shared = iq2r_glm53_pack_shared_block_fp8(
+            gate_fp8, gate_scale, up_fp8, up_scale, down_fp8, down_scale
+        )
+
     @mark_trace(prefix="iq2r_moe", torch_compile=False)
     def apply(
         self,

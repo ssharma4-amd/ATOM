@@ -1240,10 +1240,33 @@ class DeepseekV2MoE(nn.Module):
             or get_current_atom_config().load_dummy
         ):
             return
-        gate_up = _dequantize_linear(self.shared_experts.gate_up_proj)
-        down = _dequantize_linear(self.shared_experts.down_proj)
-        gate, up = gate_up.chunk(2, dim=0)
-        method.attach_shared_expert(self.experts, gate, up, down)
+        gu_proj = self.shared_experts.gate_up_proj
+        dn_proj = self.shared_experts.down_proj
+        if (
+            os.environ.get("ATOM_IQ2R_SHARED_BLOCK_FP8", "1") != "0"
+            and gu_proj.weight.dtype == torch.float8_e4m3fn
+            and dn_proj.weight.dtype == torch.float8_e4m3fn
+            and hasattr(gu_proj, "weight_scale_inv")
+            and hasattr(dn_proj, "weight_scale_inv")
+            and gu_proj.weight_scale_inv.ndim == 2
+            and dn_proj.weight_scale_inv.ndim == 2
+        ):
+            gate_fp8, up_fp8 = gu_proj.weight.chunk(2, dim=0)
+            gate_s, up_s = gu_proj.weight_scale_inv.chunk(2, dim=0)
+            method.attach_shared_expert_block_fp8(
+                self.experts,
+                gate_fp8,
+                gate_s,
+                up_fp8,
+                up_s,
+                dn_proj.weight,
+                dn_proj.weight_scale_inv,
+            )
+        else:
+            gate_up = _dequantize_linear(gu_proj)
+            down = _dequantize_linear(dn_proj)
+            gate, up = gate_up.chunk(2, dim=0)
+            method.attach_shared_expert(self.experts, gate, up, down)
         self._iq2r_fused_shared_tokens = method.fused_shared_tokens()
 
     def iq2r_fused_moe_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
