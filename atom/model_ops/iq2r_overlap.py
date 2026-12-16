@@ -9,7 +9,8 @@ import torch
 import triton
 import triton.language as tl
 
-from aiter import QuantType, dtypes, get_hip_quant, rmsnorm2d_fwd_with_add
+from aiter import QuantType, dtypes, get_hip_quant
+from aiter.ops.rmsnorm import add_rmsnorm_permuted
 from aiter.dist.parallel_state import get_tp_group
 from atom.config import get_current_atom_config
 from atom.model_ops.module_dispatch_ops import maybe_dual_stream_forward
@@ -17,6 +18,58 @@ from atom.utils.custom_register import direct_register_custom_op
 
 logger = logging.getLogger("atom")
 _PARTS = {8192: (2048, 4096, 2048), 16384: (2048, 6144, 6144, 2048)}
+
+
+@triton.jit
+def _router_block(
+    a, b, out, start, stop,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+    TILE: tl.constexpr, SEGS: tl.constexpr,
+):
+    by = tl.program_id(0)
+    bx = tl.program_id(1)
+    slots: tl.constexpr = tl.cdiv(TILE, BM)
+    tile = start // TILE + by // slots
+    row = (by % slots) * BM + tl.arange(0, BM)
+    m = tile * TILE + row
+    n = bx * BN + tl.arange(0, BN)
+    valid = (row < TILE) & (m >= start) & (m < stop)
+    # A partial tile duplicates a valid input row and masks the result.
+    pos = tl.minimum(tl.maximum(m - start, 0), stop - start - 1)
+    total = tl.full((BM, BN), 0.0, tl.float32)
+    steps: tl.constexpr = 6144 // BK // SEGS
+    for segment in tl.static_range(SEGS):
+        partial = tl.full((BM, BN), 0.0, tl.float32)
+        for k in tl.range(segment * steps, (segment + 1) * steps, num_stages=2):
+            if TILE == 80:
+                col = k * BK + (tile % 32) * 128
+                col = tl.where(col >= 6144, col - 6144, col)
+            else:
+                col = k * BK
+            kk = col + tl.arange(0, BK)
+            x = tl.load(a + pos[:, None] * 6144 + kk[None, :])
+            w = tl.load(b + n[None, :] * 6144 + kk[:, None])
+            partial = tl.dot(x, w, partial)
+        total += partial
+    tl.store(out + (m[:, None] - start) * 256 + n[None, :], total, mask=valid[:, None])
+
+
+def _partial_scores(h, weight, start, rows):
+    # Match the full router's reduction order. The 8K GEMM adds four
+    # FP32 partials. The 16K GEMM staggers K by the absolute 80-row tile.
+    if rows == 8192:
+        tile, n, splits, waves = 128, 64, 4, 2
+    else:
+        assert rows == 16384
+        tile, n, splits, waves = 80, 256, 1, 4
+    stop = start + len(h)
+    out = torch.empty((len(h), 256), dtype=torch.float32, device=h.device)
+    grid = ((triton.cdiv(stop, tile) - start // tile) * triton.cdiv(tile, 32), 256 // n)
+    _router_block[grid](
+        h, weight, out, start, stop, 32, n, 128, tile, splits,
+        num_warps=waves, matrix_instr_nonkdim=16,
+    )
+    return out
 
 
 @triton.jit
@@ -73,6 +126,7 @@ class _Pipeline:
         self.work = torch.cuda.Stream(device=device)
         self.reduce = torch.cuda.Stream(device=device, priority=-1)
         self.plans = {}
+        self.reverse = {}
         if self.comm is None or self.comm.disabled or self.comm.world_size != 4:
             return
         # Probe the live communicator. These cancellation inputs distinguish
@@ -97,11 +151,22 @@ class _Pipeline:
                     self.comm.all_reduce(tx[part], rx[part])
                     _reorder(rx[part], y[part], rev)
                 good.logical_and_((expected == y).all())
+            # Reject a different full-size GEMM implementation. Check all
+            # slice boundaries before reusing its accumulation order.
+            weight = torch.randn((256, 6144), dtype=x.dtype, device=device, generator=gen)
+            from aiter.tuned_gemm import tgemm
+            expected = tgemm.mm(x, weight, None, otype=torch.float32)
+            for part, _, _ in plan:
+                actual = _partial_scores(x[part], weight, part.start, rows)
+                good.logical_and_((expected[part] == actual).all())
             # Every rank takes the same branch, even on an unsupported topology.
             votes = self.comm.all_reduce(good.float().reshape(1))
             ok = votes.item() == 4
             if ok:
                 self.plans[rows] = plan
+                self.reverse[rows] = torch.cat(
+                    [rev + part.start * 3 // 16 for part, _, rev in plan]
+                )
             logger.info("IQ2R prefill RCCL rank %d rows %d order check %s",
                         self.comm.rank, rows, ok)
 
@@ -113,43 +178,37 @@ class _Pipeline:
         method = layer.quant_method
         parent = torch.cuda.current_stream()
         side = mlp.alt_stream
-        y, tx, rx, reduced_x, norm, res = (torch.empty_like(x) for _ in range(6))
+        y, tx, rx, norm, res = (torch.empty_like(x) for _ in range(5))
         valid = pass_scheduled_tokens_gpu(len(x))
         streams = self.work, self.reduce
         for stream in streams:
             stream.wait_stream(parent)
         ready = {}
         prev = []
-        output = torch.empty_like(x)
         if validate:
-            local = output
+            local = torch.empty_like(x)
             logits_check = torch.empty((len(x), 256), device=x.device, dtype=torch.float32)
             shared_check = torch.empty_like(x)
             all_w = torch.empty((len(x), 8), device=x.device, dtype=torch.float32)
             all_ids = torch.empty_like(all_w, dtype=torch.int32)
             self.work.wait_stream(parent)
-        with torch.cuda.stream(self.work):
-            norm.zero_()
 
         def inbound(i):
             part, fwd, rev = plan[i]
             with torch.cuda.stream(self.reduce):
                 _reorder(x[part], tx[part], fwd)
                 self.comm.all_reduce(tx[part], rx[part])
-                _reorder(rx[part], reduced_x[part], rev)
                 ready[i] = self.reduce.record_event()
 
         def outbound(i):
             part, fwd, rev = plan[i]
             with torch.cuda.stream(self.reduce):
                 self.reduce.wait_event(prev[i])
-                _reorder(output[part], tx[part], fwd)
-                self.comm.all_reduce(tx[part], rx[part])
-                _reorder(rx[part], y[part], rev)
+                self.comm.all_reduce(tx[part], y[part])
 
         # Reuse a slab only after its input reduction and the local MoE have
         # completed. An input-ready event never includes a future output.
-        lead = 2
+        lead = 2 if len(x) == 8192 else 3
         assert len(plan) >= lead
         for i in range(lead):
             inbound(i)
@@ -157,16 +216,14 @@ class _Pipeline:
             with torch.cuda.stream(self.work):
                 self.work.wait_event(ready[i])
                 h = norm[part]
-                rmsnorm2d_fwd_with_add(h, reduced_x[part], residual[part], res[part],
-                                       post_weight, eps, False, 0)
+                add_rmsnorm_permuted(
+                    h, rx[part], residual[part], res[part], post_weight, rev, eps
+                )
                 side.wait_stream(self.work)
                 with torch.cuda.stream(side):
                     shared = mlp.shared_experts(h)
                     shared_ready = side.record_event()
-                # A different row count may change the matmul reduction order.
-                # Always use the full gate geometry and consume only ready rows.
-                scores = (mlp.gate(norm) if mlp.router_dtype is None else
-                          mlp.gate(norm, otype=mlp.router_dtype))[part]
+                scores = _partial_scores(h, mlp.gate.weight, part.start, len(x))
                 scores = layer._routing_logits(h, scores)
                 rows = None if valid is None else (valid - part.start).clamp(0, len(h))
                 w, ids = rocm_aiter_grouped_topk(
@@ -181,9 +238,10 @@ class _Pipeline:
                 method.apply(
                     layer=layer, x=h, topk_weights=w, topk_ids=ids,
                     activation=layer.activation, shared_add=shared, shared_ready=shared_ready,
-                    output=output[part],
+                    output=tx[part], output_order=rev,
                 )
                 if validate:
+                    _reorder(tx[part], local[part], rev)
                     logits_check[part].copy_(scores)
                     shared_check[part].copy_(shared)
                     all_w[part].copy_(w)
@@ -195,6 +253,8 @@ class _Pipeline:
                 inbound(i + lead)
         parent.wait_stream(self.reduce)
         if validate:
+            reduced_x = torch.empty_like(x)
+            _reorder(rx, reduced_x, self.reverse[len(x)])
             return y, res, (reduced_x, norm, res, logits_check, all_w, all_ids, shared_check, local)
         return y, res, None
 
@@ -209,10 +269,10 @@ def _normal(dc, x, residual, weight, eps, emit):
     return result if emit else (*result, x.new_empty((0,)))
 
 
-def _finish(y, residual, weight, eps, emit):
+def _finish(y, residual, weight, eps, emit, order):
     norm = torch.empty_like(y)
     res = torch.empty_like(y)
-    rmsnorm2d_fwd_with_add(norm, y, residual, res, weight, eps, False, 0)
+    add_rmsnorm_permuted(norm, y, residual, res, weight, order, eps)
     q, scale = get_hip_quant(QuantType.per_Token)(norm, quant_dtype=dtypes.fp8)
     return q, res, scale, norm if emit else norm.new_empty((0,))
 
@@ -225,6 +285,10 @@ def iq2r_moe_next_norm(
     layer = get_current_atom_config().compilation_config.static_forward_context[prefix]
     if (len(x) in _PARTS and x.dtype == torch.bfloat16 and x.is_contiguous()
             and not torch.cuda.is_current_stream_capturing()
+            and layer.router_dtype == torch.float32
+            and layer.gate.weight.dtype == torch.bfloat16
+            and layer.gate.weight.is_contiguous()
+            and layer.gate.weight.shape == (256, 6144)
             and layer.experts.balance_router_logits is None
             and layer.experts.custom_routing_function is None
             and layer.experts.use_grouped_topk):
@@ -233,7 +297,8 @@ def iq2r_moe_next_norm(
         if plan is not None:
             validate = os.environ.get("ATOM_IQ2R_VALIDATE_OVERLAP") == "1"
             reduced, res, debug = pipeline.run(layer, x, residual, post_weight, post_eps, plan, validate)
-            result = _finish(reduced, res, weight, eps, emit)
+            order = pipeline.reverse[len(x)]
+            result = _finish(reduced, res, weight, eps, emit, order)
             if validate:
                 # Validation mode always passes the original result forward.
                 # Measure no latencies until every layer and rank agrees.
@@ -248,7 +313,9 @@ def iq2r_moe_next_norm(
                 reference = _normal(dc, local, r, weight, eps, emit)
                 baseline = (dc.all_reduce(x), h, r, scores, w, ids, shared, local,
                             dc.all_reduce(local), *reference)
-                trial = (*debug, reduced, *result)
+                normal_y = torch.empty_like(x)
+                _reorder(reduced, normal_y, order)
+                trial = (*debug, normal_y, *result)
                 keys = ("incoming", "norm", "residual", "router", "weights", "ids",
                         "shared", "local", "outgoing", "fp8", "residual2", "scale", "mirror")
                 diffs = {}
@@ -260,7 +327,7 @@ def iq2r_moe_next_norm(
                 if diffs:
                     logger.info("IQ2R overlap mismatch %s M%d %s", prefix, len(x), diffs)
                 else:
-                    logger.info("IQ2R overlap exact %s M%d", prefix, len(x))
+                    logger.info("IQ2R overlap exact %s M%d rank %d", prefix, len(x), pipeline.comm.rank)
                 return reference
             return result
     h, res = dc.fused_allreduce_rmsnorm(x.contiguous(), residual, post_weight, post_eps)
