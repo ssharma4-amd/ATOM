@@ -52,8 +52,14 @@ def _logits(x, weight):
     partials = x.new_empty((4, m, 256), dtype=torch.float32)
     output = x.new_empty((m, 256), dtype=torch.float32)
     _product[(triton.cdiv(m, 16) * 64,)](
-        x, weight, partials, m, mode, 2 if m == 256 else 3,
-        num_warps=1, matrix_instr_nonkdim=16,
+        x,
+        weight,
+        partials,
+        m,
+        mode,
+        2 if m == 256 else 3,
+        num_warps=1,
+        matrix_instr_nonkdim=16,
     )
     _finish[(m,)](partials, output, m * 256, num_warps=1)
     return output
@@ -109,6 +115,9 @@ class DecodeRouter:
             self.checked[key] = ok
             logger.info(
                 "IQ2R decode router %s rank %d rows %d check %s",
-                self.prefix, self.rank, m, ok,
+                self.prefix,
+                self.rank,
+                m,
+                ok,
             )
         return _logits(x, w) if self.checked[key] else None
