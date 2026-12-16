@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
 import logging
+import os
 from abc import abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -1148,6 +1149,20 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
             book_bytes = self.codebook_entries * 8
             for aux in (layer.w13_weight_scale, layer.w2_weight_scale):
                 iq2r_v2_check_codebook(aux[:, :book_bytes].view(torch.float8_e4m3fn))
+        # The v5 checkpoint remains byte-packed. Reorder only the loaded
+        # TP4 gate shard. Its distinct shape lets the kernel select the
+        # signed table without a device read or an extra forward argument.
+        if (
+            self.codebook_entries == 64
+            and self.tp_size == 4
+            and not get_current_atom_config().load_dummy
+            and os.environ.get("ATOM_IQ2R_V5_SIGNED_GATE", "0") == "1"
+            and layer.w13_weight.ndim == 2
+        ):
+            from aiter.ops.iq2r_v5_lookup import iq2r_v5_gate_lookup
+
+            layer.w13_weight.data = iq2r_v5_gate_lookup(layer.w13_weight)
+            logger.info("IQ2R v5 signed gate loaded on TP rank %d", self.tp_rank)
         self._glm53_workspace(layer.w13_weight.device)
 
     def _glm53_workspace(self, device: torch.device):
