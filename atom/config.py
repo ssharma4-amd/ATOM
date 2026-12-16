@@ -546,6 +546,7 @@ class QuantizationConfig:
                     os.environ.get("ATOM_IQ2R_V5_SIGNED_GATE") == "1",
                     os.environ.get("ATOM_IQ2R_V5_SIGNED_DOWN") == "1",
                     os.environ.get("ATOM_IQ2R_V5_FUSED_ROUTER") == "1",
+                    os.environ.get("ATOM_IQ2R_V5_DECODE_ROUTER") == "1",
                     os.environ.get("ATOM_IQ2R_V5_PREFILL_SHARED_ADD") == "1",
                     os.environ.get("ATOM_IQ2R_V5_PREFILL_OVERLAP") == "1",
                     os.environ.get("ATOM_IQ2R_V5_COMM_OVERLAP") == "1",

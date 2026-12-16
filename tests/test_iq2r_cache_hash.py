@@ -14,6 +14,7 @@ from atom.config import QuantizationConfig
         ("ATOM_IQ2R_V5_SIGNED_GATE", "0"),
         ("ATOM_IQ2R_V5_SIGNED_DOWN", "0"),
         ("ATOM_IQ2R_V5_FUSED_ROUTER", "0"),
+        ("ATOM_IQ2R_V5_DECODE_ROUTER", "0"),
         ("ATOM_IQ2R_V5_PREFILL_SHARED_ADD", "0"),
         ("ATOM_IQ2R_V5_PREFILL_OVERLAP", "0"),
         ("ATOM_IQ2R_V5_COMM_OVERLAP", "0"),

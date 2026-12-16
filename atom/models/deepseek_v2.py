@@ -1352,6 +1352,15 @@ class DeepseekV2MoE(nn.Module):
             gate, up = gate_up.chunk(2, dim=0)
             method.attach_shared_expert(self.experts, gate, up, down)
         self._iq2r_fused_shared_tokens = method.fused_shared_tokens()
+        if (
+            method.layout == "glm53-packed-v5"
+            and method.tp_size in (4, 8)
+            and self.router_dtype == torch.float32
+            and os.environ.get("ATOM_IQ2R_V5_DECODE_ROUTER") == "1"
+        ):
+            from atom.model_ops.iq2r_decode_router import DecodeRouter
+
+            self._iq2r_decode_router = DecodeRouter(self.prefix, method.tp_rank)
         self._iq2r_prefill_overlap = (
             os.environ.get("ATOM_IQ2R_V5_PREFILL_OVERLAP", "0") == "1"
             and self.alt_stream is not None
@@ -1368,6 +1377,12 @@ class DeepseekV2MoE(nn.Module):
 
     def iq2r_fused_moe_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # The IQ2R launches add the shared expert (Iq2rMoEMethod.apply).
+        router = getattr(self, "_iq2r_decode_router", None)
+        if router is not None:
+            logits = router(hidden_states, self.gate)
+            if logits is not None:
+                result = self.experts(hidden_states=hidden_states, router_logits=logits)
+                return self.combine_outputs(result, None, hidden_states)
         return self.combine_outputs(
             self.routed_expert_forward(hidden_states), None, hidden_states
         )
