@@ -37,6 +37,7 @@ from aiter import (
 )
 from aiter.dist.communication_op import tensor_model_parallel_all_reduce
 from aiter.dist.parallel_state import (
+    get_dp_group,
     get_pp_group,
     get_tensor_model_parallel_world_size,
 )
@@ -1169,13 +1170,27 @@ class DeepseekV2MoE(nn.Module):
             compilation_config = get_current_atom_config().compilation_config
             compilation_config.static_forward_context[prefix] = self
 
-    def routed_expert_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def routed_expert_forward(
+        self,
+        hidden_states: torch.Tensor,
+        shared_add: torch.Tensor | None = None,
+        shared_ready: torch.cuda.Event | None = None,
+    ) -> torch.Tensor:
         # `otype` must match the correction bias -- see `_moe_router_dtype`.
         router_logits = (
             self.gate(hidden_states)
             if self.router_dtype is None
             else self.gate(hidden_states, otype=self.router_dtype)
         )
+        if shared_add is not None:
+            # Like forward_maybe_comm_fused, this runs inside the opaque
+            # maybe_dual_stream_forward op. Preserve the usual routing cast.
+            return self.experts.forward_impl(
+                hidden_states,
+                self.experts._routing_logits(hidden_states, router_logits),
+                shared_add=shared_add,
+                shared_ready=shared_ready,
+            )
         final_hidden_states = self.experts(
             hidden_states=hidden_states, router_logits=router_logits
         )
@@ -1231,6 +1246,8 @@ class DeepseekV2MoE(nn.Module):
 
         method = getattr(self.experts, "quant_method", None)
         self._iq2r_fused_shared_tokens = 0
+        self._iq2r_prefill_add = False
+        self._iq2r_prefill_overlap = False
         if (
             not isinstance(method, Iq2rMoEMethod)
             or self.n_shared_experts is None
@@ -1268,6 +1285,19 @@ class DeepseekV2MoE(nn.Module):
             gate, up = gate_up.chunk(2, dim=0)
             method.attach_shared_expert(self.experts, gate, up, down)
         self._iq2r_fused_shared_tokens = method.fused_shared_tokens()
+        self._iq2r_prefill_overlap = (
+            os.environ.get("ATOM_IQ2R_V5_PREFILL_OVERLAP", "0") == "1"
+            and self.alt_stream is not None
+        )
+        self._iq2r_prefill_add = (
+            os.environ.get("ATOM_IQ2R_V5_PREFILL_SHARED_ADD", "0") == "1"
+            and method.codebook_entries == 64
+            and method.tp_size == 4
+            and get_dp_group().world_size == 1
+            and not self.experts.reduce_results
+            and not self.experts.moe_parallel_config.pcp_merge
+            and self.experts.moe_parallel_config.dp_logical_ratio == 1
+        )
 
     def iq2r_fused_moe_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # The IQ2R launches add the shared expert (Iq2rMoEMethod.apply).
@@ -1280,6 +1310,26 @@ class DeepseekV2MoE(nn.Module):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         shared_output = None
+        if (
+            getattr(self, "_iq2r_prefill_add", False)
+            and hidden_states.shape[0] > 1024
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            ready = None
+            if self._iq2r_prefill_overlap:
+                current = torch.cuda.current_stream()
+                self.alt_stream.wait_stream(current)
+                with torch.cuda.stream(self.alt_stream):
+                    shared_output = self.shared_experts(hidden_states)
+                    ready = self.alt_stream.record_event()
+            else:
+                shared_output = self.shared_experts(hidden_states)
+            routed = self.routed_expert_forward(hidden_states, shared_output, ready)
+            if ready is not None:
+                # The final read of the shared result is on the routed stream.
+                # Fence reuse on its allocation stream before dropping it.
+                self.alt_stream.wait_stream(current)
+            return self.combine_outputs(routed, None, hidden_states)
         if (
             self.n_shared_experts is not None
             and not self.is_rocm_aiter_fusion_shared_expert_enabled

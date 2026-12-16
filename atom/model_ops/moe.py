@@ -1163,6 +1163,17 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
 
             layer.w13_weight.data = iq2r_v5_gate_lookup(layer.w13_weight)
             logger.info("IQ2R v5 signed gate loaded on TP rank %d", self.tp_rank)
+        if (
+            self.codebook_entries == 64
+            and self.tp_size == 4
+            and not get_current_atom_config().load_dummy
+            and os.environ.get("ATOM_IQ2R_V5_SIGNED_DOWN", "0") == "1"
+            and layer.w2_weight.ndim == 2
+        ):
+            from aiter.ops.iq2r_v5_lookup import iq2r_v5_down_lookup
+
+            layer.w2_weight.data = iq2r_v5_down_lookup(layer.w2_weight)
+            logger.info("IQ2R v5 signed down loaded on TP rank %d", self.tp_rank)
         self._glm53_workspace(layer.w13_weight.device)
 
     def _glm53_workspace(self, device: torch.device):
@@ -1235,6 +1246,8 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
         prefix: str = "",
         x_scale: torch.Tensor | None = None,
         scheduled_tokens_gpu: torch.Tensor | None = None,
+        shared_add: torch.Tensor | None = None,
+        shared_ready: torch.cuda.Event | None = None,
     ) -> torch.Tensor:
         if activation != ActivationType.Silu:
             raise ValueError(f"IQ2R does not support {activation} here")
@@ -1260,6 +1273,8 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
             output,
             self._glm53_workspace(x.device),
             shared=shared,
+            shared_add=shared_add,
+            shared_ready=shared_ready,
         )
         return output
 
@@ -5717,7 +5732,7 @@ class FusedMoE(torch.nn.Module):
         topk_weights, topk_ids = self.quant_method.place_experts(
             self, topk_weights, topk_ids, gathered
         )
-        # Only Mxfp4MoEMethod takes a shared output (combine_accepts_shared).
+        # MXFP4 combine and TP4 IQ2R prefill can consume a shared output.
         shared_kwargs = (
             {}
             if shared_add is None
