@@ -24,6 +24,7 @@
 """Inference-only DeepseekV2/DeepseekV3 model."""
 
 import logging
+import os
 from typing import ClassVar
 
 import torch
@@ -36,6 +37,7 @@ from aiter import (
 )
 from aiter.dist.communication_op import tensor_model_parallel_all_reduce
 from aiter.dist.parallel_state import (
+    get_dp_group,
     get_pp_group,
     get_tensor_model_parallel_world_size,
 )
@@ -65,6 +67,7 @@ from atom.distributed.pcp_utils import (
 # shared with deepseek_v4. DeepseekV2MoE.forward dispatches via this op when
 # `_use_dual_stream` is True so torch.compile/Dynamo treats stream code as opaque.
 from atom.model_ops import module_dispatch_ops as _module_dispatch_ops  # noqa: F401
+from atom.model_ops import iq2r_overlap as _iq2r_overlap  # noqa: F401
 from atom.model_ops.activation import SiluAndMul
 from atom.model_ops.attention_mla import (
     MLAModules,
@@ -1232,13 +1235,27 @@ class DeepseekV2MoE(nn.Module):
             compilation_config = get_current_atom_config().compilation_config
             compilation_config.static_forward_context[prefix] = self
 
-    def routed_expert_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def routed_expert_forward(
+        self,
+        hidden_states: torch.Tensor,
+        shared_add: torch.Tensor | None = None,
+        shared_ready: torch.cuda.Event | None = None,
+    ) -> torch.Tensor:
         # `otype` must match the correction bias -- see `_moe_router_dtype`.
         router_logits = (
             self.gate(hidden_states)
             if self.router_dtype is None
             else self.gate(hidden_states, otype=self.router_dtype)
         )
+        if shared_add is not None:
+            # Like forward_maybe_comm_fused, this runs inside the opaque
+            # maybe_dual_stream_forward op. Preserve the usual routing cast.
+            return self.experts.forward_impl(
+                hidden_states,
+                self.experts._routing_logits(hidden_states, router_logits),
+                shared_add=shared_add,
+                shared_ready=shared_ready,
+            )
         final_hidden_states = self.experts(
             hidden_states=hidden_states, router_logits=router_logits
         )
@@ -1287,11 +1304,114 @@ class DeepseekV2MoE(nn.Module):
         )
         return final_hidden_states.view(num_tokens, hidden_dim)
 
+    def process_weights_after_loading(self) -> None:
+        """IQ2R experts: run the shared expert inside the IQ2R launches for
+        batches the fused kernels cover (ATOM_IQ2R_FUSE_SHARED=0 keeps it a
+        separate MLP). Parents are processed before their children, so the
+        shared expert still holds its checkpoint FP8 weights here."""
+        from atom.model_ops.moe import Iq2rMoEMethod
+
+        method = getattr(self.experts, "quant_method", None)
+        self._iq2r_fused_shared_tokens = 0
+        self._iq2r_prefill_add = False
+        self._iq2r_prefill_overlap = False
+        if (
+            not isinstance(method, Iq2rMoEMethod)
+            or self.n_shared_experts is None
+            or self.is_rocm_aiter_fusion_shared_expert_enabled
+            or not self._use_dual_stream
+            or os.environ.get("ATOM_IQ2R_FUSE_SHARED", "1") == "0"
+            or get_current_atom_config().load_dummy
+        ):
+            return
+        gu_proj = self.shared_experts.gate_up_proj
+        dn_proj = self.shared_experts.down_proj
+        if (
+            os.environ.get("ATOM_IQ2R_SHARED_BLOCK_FP8", "1") != "0"
+            and gu_proj.weight.dtype == torch.float8_e4m3fn
+            and dn_proj.weight.dtype == torch.float8_e4m3fn
+            and hasattr(gu_proj, "weight_scale_inv")
+            and hasattr(dn_proj, "weight_scale_inv")
+            and gu_proj.weight_scale_inv.ndim == 2
+            and dn_proj.weight_scale_inv.ndim == 2
+        ):
+            gate_fp8, up_fp8 = gu_proj.weight.chunk(2, dim=0)
+            gate_s, up_s = gu_proj.weight_scale_inv.chunk(2, dim=0)
+            method.attach_shared_expert_block_fp8(
+                self.experts,
+                gate_fp8,
+                gate_s,
+                up_fp8,
+                up_s,
+                dn_proj.weight,
+                dn_proj.weight_scale_inv,
+            )
+        else:
+            gate_up = _dequantize_linear(gu_proj)
+            down = _dequantize_linear(dn_proj)
+            gate, up = gate_up.chunk(2, dim=0)
+            method.attach_shared_expert(self.experts, gate, up, down)
+        self._iq2r_fused_shared_tokens = method.fused_shared_tokens()
+        if (
+            method.layout == "glm53-packed-v5"
+            and method.tp_size in (4, 8)
+            and self.router_dtype == torch.float32
+            and os.environ.get("ATOM_IQ2R_V5_DECODE_ROUTER") == "1"
+        ):
+            from atom.model_ops.iq2r_decode_router import DecodeRouter
+
+            self._iq2r_decode_router = DecodeRouter(self.prefix, method.tp_rank)
+        self._iq2r_prefill_overlap = (
+            os.environ.get("ATOM_IQ2R_V5_PREFILL_OVERLAP", "0") == "1"
+            and self.alt_stream is not None
+        )
+        self._iq2r_prefill_add = (
+            os.environ.get("ATOM_IQ2R_V5_PREFILL_SHARED_ADD", "0") == "1"
+            and method.codebook_entries == 64
+            and method.tp_size == 4
+            and get_dp_group().world_size == 1
+            and not self.experts.reduce_results
+            and not self.experts.moe_parallel_config.pcp_merge
+            and self.experts.moe_parallel_config.dp_logical_ratio == 1
+        )
+
+    def iq2r_fused_moe_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # The IQ2R launches add the shared expert (Iq2rMoEMethod.apply).
+        router = getattr(self, "_iq2r_decode_router", None)
+        if router is not None:
+            logits = router(hidden_states, self.gate)
+            if logits is not None:
+                result = self.experts(hidden_states=hidden_states, router_logits=logits)
+                return self.combine_outputs(result, None, hidden_states)
+        return self.combine_outputs(
+            self.routed_expert_forward(hidden_states), None, hidden_states
+        )
+
     def single_stream_moe_forward(
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         shared_output = None
+        if (
+            getattr(self, "_iq2r_prefill_add", False)
+            and hidden_states.shape[0] > 1024
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            ready = None
+            if self._iq2r_prefill_overlap:
+                current = torch.cuda.current_stream()
+                self.alt_stream.wait_stream(current)
+                with torch.cuda.stream(self.alt_stream):
+                    shared_output = self.shared_experts(hidden_states)
+                    ready = self.alt_stream.record_event()
+            else:
+                shared_output = self.shared_experts(hidden_states)
+            routed = self.routed_expert_forward(hidden_states, shared_output, ready)
+            if ready is not None:
+                # The final read of the shared result is on the routed stream.
+                # Fence reuse on its allocation stream before dropping it.
+                self.alt_stream.wait_stream(current)
+            return self.combine_outputs(routed, None, hidden_states)
         if (
             self.n_shared_experts is not None
             and not self.is_rocm_aiter_fusion_shared_expert_enabled
@@ -1317,6 +1437,22 @@ class DeepseekV2MoE(nn.Module):
 
         # Non-dual-stream path: shared experts + routed experts sequentially
         return self.single_stream_moe_forward(hidden_states)
+
+
+def _dequantize_linear(linear: nn.Module) -> torch.Tensor:
+    """FP32 weight [out, in] of a checkpoint-format linear: BF16, or FP8 with a
+    per-row or per-block (``weight_scale`` [ceil(out/b), ceil(in/b)]) scale."""
+    weight = linear.weight.float()
+    scale = getattr(linear, "weight_scale", None)
+    if scale is None:
+        return weight
+    scale = scale.float()
+    if scale.dim() == 1 or scale.shape[1] == 1:
+        return weight * scale.reshape(-1, 1)
+    rows = -(-weight.shape[0] // scale.shape[0])
+    columns = -(-weight.shape[1] // scale.shape[1])
+    expanded = scale.repeat_interleave(rows, 0).repeat_interleave(columns, 1)
+    return weight * expanded[: weight.shape[0], : weight.shape[1]]
 
 
 def yarn_get_mscale(scale: float = 1, mscale: float = 1) -> float:
@@ -2388,6 +2524,9 @@ class DeepseekV2MLAAttention(nn.Module):
         )
 
 
+_IQ2R_PER_TOKEN = QuantType.per_Token.value
+
+
 class DeepseekV2DecoderLayer(nn.Module):
     def __init__(
         self,
@@ -2575,9 +2714,13 @@ class DeepseekV2DecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
+        iq2r_next_norm: RMSNorm | None = None,
     ) -> torch.Tensor:
         # Self Attention
-        if self.fuse_input_norm_quant:
+        if isinstance(hidden_states, tuple):
+            # The preceding IQ2R layer already ran this input norm.
+            pass
+        elif self.fuse_input_norm_quant:
             assert self.quant_dtype is not None
             weight = self.input_layernorm.weight
             eps = self.input_layernorm.eps
@@ -2668,6 +2811,14 @@ class DeepseekV2DecoderLayer(nn.Module):
                 residual *= 1.0 / self.routed_scaling_factor
 
         # Fully Connected
+        if iq2r_next_norm is not None:
+            emit = iq2r_next_norm.fused_quant_emit_bf16
+            q, residual, scales, bf16 = torch.ops.aiter.iq2r_moe_next_norm(
+                hidden_states.contiguous(), residual, self.post_attention_layernorm.weight,
+                self.post_attention_layernorm.eps, iq2r_next_norm.weight,
+                iq2r_next_norm.eps, self.mlp.prefix, emit,
+            )
+            return ((q, scales, bf16) if emit else (q, scales)), residual
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         hidden_states = self.mlp(hidden_states)
 
@@ -2787,6 +2938,7 @@ class DeepseekV2Model(nn.Module):
         else:
             self.norm = PPMissingLayer()
         self.aux_hidden_state_layers: tuple[int, ...] = ()
+        self._iq2r_comm_overlap = os.environ.get("ATOM_IQ2R_V5_COMM_OVERLAP", "0") == "1"
 
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], config.hidden_size
@@ -2820,6 +2972,26 @@ class DeepseekV2Model(nn.Module):
                 aux_hidden_states.append(
                     hidden_states if residual is None else hidden_states + residual
                 )
+            if (self._iq2r_comm_overlap and not self.aux_hidden_state_layers
+                    and idx + 1 < self.end_layer
+                    and isinstance(layer.mlp, DeepseekV2MoE)
+                    and (layer.mlp._iq2r_prefill_add
+                         or (hasattr(layer.mlp.experts.quant_method, "tp_size")
+                             and layer.mlp.experts.quant_method.tp_size == 8
+                             and getattr(layer.mlp.experts.quant_method, "codebook_entries", None) == 64))
+                    and layer.mlp._iq2r_prefill_overlap
+                    and layer.post_attention_layernorm.fused_allreduce
+                    and not layer.post_attention_layernorm.use_fused_quant
+                    and not layer.mlp.reduce_results
+                    and not self.layers[idx + 1].fuse_input_norm_quant):
+                following = self.layers[idx + 1].input_layernorm
+                if (following.fused_allreduce and following.use_fused_quant
+                        and following.quant_type.value == _IQ2R_PER_TOKEN
+                        and following.x_pad_to_multiple == 0):
+                    hidden_states, residual = layer(
+                        positions, hidden_states, residual, iq2r_next_norm=following
+                    )
+                    continue
             hidden_states, residual = layer(positions, hidden_states, residual)
 
         if not get_pp_group().is_last_rank:
@@ -3040,8 +3212,8 @@ class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
         # "indexer.weights_proj".  str.replace translates each exclude entry.
         "indexers_proj": "indexer.weights_proj",
     }
-    # IQ2R checkpoints store each layer's routed and fused shared experts as one
-    # stacked gate/up and down matrix.
+    # IQ2R checkpoints store each layer's routed experts as one stacked gate/up
+    # and down matrix; the shared expert keeps its FP8 checkpoint weights.
     weights_mapping: ClassVar[dict[str, str]] = {
         ".mlp.up_gate_proj.0.iq2r_data": ".mlp.experts.w13_weight",
         ".mlp.up_gate_proj.0.iq2r_auxiliary": ".mlp.experts.w13_weight_scale",

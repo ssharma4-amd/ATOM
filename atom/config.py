@@ -534,6 +534,25 @@ class QuantizationConfig:
         factors.append(self.global_spec)
         factors.append(self.layer_pattern_specs)
         factors.append(self.exclude_layers)
+        if self.quant_method == "iq2r":
+            # IQ2R options can change the traced MoE and RMSNorm boundaries.
+            # Include the defaults too, so an old opt-in graph cannot load
+            # when the next server starts without those environment settings.
+            factors.append(
+                (
+                    "iq2r",
+                    os.environ.get("ATOM_IQ2R_FUSE_SHARED", "1") != "0",
+                    os.environ.get("ATOM_IQ2R_SHARED_BLOCK_FP8", "1") != "0",
+                    os.environ.get("ATOM_IQ2R_V5_SIGNED_GATE") == "1",
+                    os.environ.get("ATOM_IQ2R_V5_SIGNED_DOWN") == "1",
+                    os.environ.get("ATOM_IQ2R_V5_FUSED_ROUTER") == "1",
+                    os.environ.get("ATOM_IQ2R_V5_DECODE_ROUTER") == "1",
+                    os.environ.get("ATOM_IQ2R_V5_PREFILL_SHARED_ADD") == "1",
+                    os.environ.get("ATOM_IQ2R_V5_PREFILL_OVERLAP") == "1",
+                    os.environ.get("ATOM_IQ2R_V5_COMM_OVERLAP") == "1",
+                    os.environ.get("ATOM_IQ2R_V5_PREFILL_GRAPHS", ""),
+                )
+            )
         if self.online_quant:
             factors.append(self.online_layer_pattern_specs)
             factors.append(self.online_global_spec)
