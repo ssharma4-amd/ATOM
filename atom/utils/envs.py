@@ -1412,6 +1412,39 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4": lambda: (
         os.getenv("ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4", "0") == "1"
     ),
+    # --- IQ2R GLM-5.3 MoE (aiter glm53-packed-v2/-v3/-v5 checkpoints) ---
+    # Run the shared expert inside the IQ2R MoE launches for batches up to
+    # aiter's FUSED_SHARED_TOKENS rows; 0 always keeps it a separate MLP.
+    "ATOM_IQ2R_FUSE_SHARED": lambda: os.getenv("ATOM_IQ2R_FUSE_SHARED", "1") != "0",
+    # Keep the checkpoint's 128x128 block-FP8 shared weights in the fused slot
+    # (0: the earlier MXFP8 re-quantized copy).
+    "ATOM_IQ2R_SHARED_BLOCK_FP8": lambda: os.getenv("ATOM_IQ2R_SHARED_BLOCK_FP8", "1")
+    != "0",
+    # Opt-in v5 paths (glm53-packed-v5). Each matches the default path bit for
+    # bit; see aiter docs/iq2r_glm53_v5.md.
+    "ATOM_IQ2R_V5_SIGNED_GATE": lambda: os.getenv("ATOM_IQ2R_V5_SIGNED_GATE", "0")
+    == "1",
+    "ATOM_IQ2R_V5_SIGNED_DOWN": lambda: os.getenv("ATOM_IQ2R_V5_SIGNED_DOWN", "0")
+    == "1",
+    "ATOM_IQ2R_V5_FUSED_ROUTER": lambda: os.getenv("ATOM_IQ2R_V5_FUSED_ROUTER", "0")
+    == "1",
+    "ATOM_IQ2R_V5_DECODE_ROUTER": lambda: os.getenv("ATOM_IQ2R_V5_DECODE_ROUTER", "0")
+    == "1",
+    "ATOM_IQ2R_V5_PREFILL_SHARED_ADD": lambda: (
+        os.getenv("ATOM_IQ2R_V5_PREFILL_SHARED_ADD", "0") == "1"
+    ),
+    "ATOM_IQ2R_V5_PREFILL_OVERLAP": lambda: os.getenv(
+        "ATOM_IQ2R_V5_PREFILL_OVERLAP", "0"
+    )
+    == "1",
+    "ATOM_IQ2R_V5_COMM_OVERLAP": lambda: os.getenv("ATOM_IQ2R_V5_COMM_OVERLAP", "0")
+    == "1",
+    # Comma list of prefill lengths (multiples of 1024 up to 7168) whose
+    # post-attention block replays from a HIP graph; empty disables.
+    "ATOM_IQ2R_V5_PREFILL_GRAPHS": lambda: os.getenv("ATOM_IQ2R_V5_PREFILL_GRAPHS", ""),
+    # Check every overlapped prefill against the eager path (debugging; slow).
+    "ATOM_IQ2R_VALIDATE_OVERLAP": lambda: os.getenv("ATOM_IQ2R_VALIDATE_OVERLAP", "0")
+    == "1",
     # MiniMax-M3.1 as a TP1 P/D prefill producer on gfx950: decoder layers on fused
     # kernels, same bits (atom/model_ops/minimax_m3/tp1_prefill.py). 0: generic.
     "ATOM_M3_TP1_PREFILL": lambda: _flag_env("ATOM_M3_TP1_PREFILL", "1"),

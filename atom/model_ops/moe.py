@@ -3,7 +3,6 @@
 # Copyright (c) 2024-2025 ATOM Project Contributors
 
 import logging
-import os
 from abc import abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -1048,8 +1047,7 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
         self.layout = layout
         self.codebook_entries = _IQ2R_GLM53_LAYOUTS[layout]
         self.fuse_small_router = (
-            layout == "glm53-packed-v5"
-            and os.environ.get("ATOM_IQ2R_V5_FUSED_ROUTER") == "1"
+            layout == "glm53-packed-v5" and envs.ATOM_IQ2R_V5_FUSED_ROUTER
         )
 
     def create_weights(
@@ -1114,7 +1112,11 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
             shapes = {
                 "w13_weight": iq2r_glm53_gate_bytes(gate_n, entries),
                 "w13_weight_scale": iq2r_glm53_v2_aux_bytes(
-                    gate_n, hidden_size, self.classes, gate=True, codebook_entries=entries
+                    gate_n,
+                    hidden_size,
+                    self.classes,
+                    gate=True,
+                    codebook_entries=entries,
                 ),
                 "w2_weight": down_metadata.data_bytes,
                 "w2_weight_scale": iq2r_glm53_v2_aux_bytes(
@@ -1194,9 +1196,11 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
                 q_per = quads // self.tp_size
                 q0, q1 = self.tp_rank * q_per, (self.tp_rank + 1) * q_per
                 copies = weight[:, :IQ2R_V5_CODEBOOK_BYTES]
-                d_tab = weight[:, IQ2R_V5_CODEBOOK_BYTES:-8].reshape(
-                    e, quads, (self.hidden_size // 256) * 64
-                )[:, q0:q1].reshape(e, -1)
+                d_tab = (
+                    weight[:, IQ2R_V5_CODEBOOK_BYTES:-8]
+                    .reshape(e, quads, (self.hidden_size // 256) * 64)[:, q0:q1]
+                    .reshape(e, -1)
+                )
                 return torch.cat((copies, d_tab, weight[:, -8:]), dim=1).contiguous()
             if name == "w2_weight":
                 triplets = self.hidden_size // 48
@@ -1204,7 +1208,9 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
                 kt_per = kt // self.tp_size
                 k0, k1 = self.tp_rank * kt_per, (self.tp_rank + 1) * kt_per
                 return (
-                    weight.reshape(e, triplets, kt, IQ2R_V5_TRIPLET_TILE_BYTES)[:, :, k0:k1]
+                    weight.reshape(e, triplets, kt, IQ2R_V5_TRIPLET_TILE_BYTES)[
+                        :, :, k0:k1
+                    ]
                     .reshape(e, -1)
                     .contiguous()
                 )
@@ -1213,9 +1219,11 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
             c_per = cols // self.tp_size
             c0, c1 = self.tp_rank * c_per, (self.tp_rank + 1) * c_per
             copies = weight[:, :IQ2R_V5_CODEBOOK_BYTES]
-            d_tab = weight[:, IQ2R_V5_CODEBOOK_BYTES:-8].reshape(
-                e, triplets, cols, 64
-            )[:, :, c0:c1].reshape(e, -1)
+            d_tab = (
+                weight[:, IQ2R_V5_CODEBOOK_BYTES:-8]
+                .reshape(e, triplets, cols, 64)[:, :, c0:c1]
+                .reshape(e, -1)
+            )
             return torch.cat((copies, d_tab, weight[:, -8:]), dim=1).contiguous()
         if name == "w13_weight":
             return iq2r_glm53_slice_gate(
@@ -1261,7 +1269,7 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
             self.codebook_entries == 64
             and self.tp_size in (4, 8)
             and not get_current_atom_config().load_dummy
-            and os.environ.get("ATOM_IQ2R_V5_SIGNED_GATE", "0") == "1"
+            and envs.ATOM_IQ2R_V5_SIGNED_GATE
             and layer.w13_weight.ndim == 2
         ):
             from aiter.ops.iq2r_v5_lookup import iq2r_v5_gate_lookup
@@ -1272,7 +1280,7 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
             self.codebook_entries == 64
             and self.tp_size == 4
             and not get_current_atom_config().load_dummy
-            and os.environ.get("ATOM_IQ2R_V5_SIGNED_DOWN", "0") == "1"
+            and envs.ATOM_IQ2R_V5_SIGNED_DOWN
             and layer.w2_weight.ndim == 2
         ):
             from aiter.ops.iq2r_v5_lookup import iq2r_v5_down_lookup
@@ -6639,7 +6647,9 @@ class FusedMoE(torch.nn.Module):
             and shared_add is None
             and shared_ready is None
         ):
-            fused = self.quant_method.try_small_router(self, hidden_states, router_logits)
+            fused = self.quant_method.try_small_router(
+                self, hidden_states, router_logits
+            )
             if fused is not None:
                 return fused
 

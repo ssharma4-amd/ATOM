@@ -250,6 +250,24 @@ GDN backend selection is owned by `atom/model_ops/fla_ops/gdn_flydsl.py`. `ATOM_
 | **ATOM_GLM5_FORCE_DENSE_MLA** | bool | 0 (false) | Disable sparse MLA for short-context bring-up comparisons. |
 | **ATOM_GLM5_DISABLE_FUSED_MHC** | bool | 0 (false) | Force the PyTorch mHC reference path instead of AITER's fused kernels. |
 
+### IQ2R (GLM-5.3 2-bit routed experts)
+
+These apply to GLM-5.3 checkpoints with `quant_method: iq2r` (aiter `glm53-packed-v2`, `-v3` and `-v5` layouts; see aiter `docs/iq2r_glm53.md` and `docs/iq2r_glm53_v5.md`) at TP4 or TP8. Each is part of the compile cache key. Run with `ATOM_MONO_ENABLE=0`: the GLM MonoKernel supports only MXFP4 experts.
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_IQ2R_FUSE_SHARED** | bool | 1 (true) | Run the shared expert inside the IQ2R MoE launches for batches up to aiter's `FUSED_SHARED_TOKENS` (256) rows; larger batches run it as a separate MLP. Independent of dual-stream MoE and TBO. `0` always keeps it a separate MLP. |
+| **ATOM_IQ2R_SHARED_BLOCK_FP8** | bool | 1 (true) | In the fused slot, keep the checkpoint's 128x128 block-FP8 shared-expert weights. `0` uses the earlier MXFP8 re-quantized copy. |
+| **ATOM_IQ2R_V5_SIGNED_GATE** | bool | 0 (false) | v5 only: keep the gate/up lookup in its size-preserving signed layout after TP slicing. Same output bits as the default. |
+| **ATOM_IQ2R_V5_SIGNED_DOWN** | bool | 0 (false) | v5 only: the same for the down lookup. Recommended at TP4; TP8 uses the default layout. |
+| **ATOM_IQ2R_V5_FUSED_ROUTER** | bool | 0 (false) | v5, pure TP: fused biased top-8 routing and decode route preparation for small decode batches (aiter `topk_reg_wave`). Same ids and weights as `biased_grouped_topk`. |
+| **ATOM_IQ2R_V5_DECODE_ROUTER** | bool | 0 (false) | v5, TP4/TP8 with an FP32 router: BF16 decode gate GEMM in the gfx950 FP32 reduction order, probed against the reference gate per layer at startup. |
+| **ATOM_IQ2R_V5_PREFILL_SHARED_ADD** | bool | 0 (false) | v5 prefill: add the shared-expert output in the final down reduction. |
+| **ATOM_IQ2R_V5_PREFILL_OVERLAP** | bool | 0 (false) | v5 prefill: overlap the separate shared MLP with the routed gate on a second stream. |
+| **ATOM_IQ2R_V5_COMM_OVERLAP** | bool | 0 (false) | v5 TP4 prefill: overlap the tensor-parallel reductions with router slices and the permuted RMSNorm (aiter `add_rmsnorm_permuted`). |
+| **ATOM_IQ2R_V5_PREFILL_GRAPHS** | str | (empty) | v5 prefill: comma list of prefill lengths (multiples of 1024 up to 7168, e.g. `1024`) whose post-attention block replays from a HIP graph. The first replay of each length is checked byte for byte against eager execution. |
+| **ATOM_IQ2R_VALIDATE_OVERLAP** | bool | 0 (false) | Debugging: check every overlapped prefill and graph replay against the eager path (slow). |
+
 ### Native model decode
 
 | Variable | Type | Default | Description |

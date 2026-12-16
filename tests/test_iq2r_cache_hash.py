@@ -31,6 +31,8 @@ def test_iq2r_dispatch_hash(monkeypatch, flag, default):
     assert baseline != plain_hash
     monkeypatch.setenv(flag, default)
     assert quant.compute_hash() == baseline
-    monkeypatch.setenv(flag, "8192" if default == "" else "0" if default == "1" else "1")
+    monkeypatch.setenv(
+        flag, "8192" if default == "" else "0" if default == "1" else "1"
+    )
     assert quant.compute_hash() != baseline
     assert plain.compute_hash() == plain_hash
