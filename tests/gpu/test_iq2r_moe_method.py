@@ -281,7 +281,7 @@ def test_iq2r_glm53_packed_apply_runs_the_glm53_moe(aiter_iq2r, monkeypatch):
     )
     shared_calls = []
 
-    def moe_out(*args, shared=None):
+    def moe_out(*args, shared=None, **kwargs):
         calls.append(args)
         shared_calls.append(shared)
 
@@ -338,7 +338,9 @@ def test_iq2r_glm53_apply_fuses_the_attached_shared_expert(aiter_iq2r, monkeypat
     seen = []
     monkeypatch.setattr(method, "_glm53_workspace", lambda device: None)
     monkeypatch.setattr(
-        aiter_iq2r, "iq2r_glm53_moe_out", lambda *args, shared=None: seen.append(shared)
+        aiter_iq2r,
+        "iq2r_glm53_moe_out",
+        lambda *args, shared=None, **kwargs: seen.append(shared),
     )
     limit = method.fused_shared_tokens()
     assert limit == aiter_iq2r.FUSED_SHARED_TOKENS
