@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 from __future__ import annotations
 
@@ -95,6 +96,7 @@ def _config(
             tensor_parallel_size=tp,
             pipeline_parallel_size=pp,
             decode_context_parallel_size=dcp,
+            dcp_config=SimpleNamespace(interleave_size=1),
             prefill_context_parallel_size=pcp,
             enable_dp_attention=enable_dp_attention,
             enable_expert_parallel=enable_expert_parallel,
@@ -118,6 +120,12 @@ def _config(
     [
         ({"pp": 2}, "does not support PP"),
         ({"dcp": 2}, "does not support DCP"),
+        ({"tp": 8, "dcp": 8}, "does not support DCP"),
+        ({"tp": 8, "dcp": 4, "model_type": "glm_moe_dsa"}, "does not support DCP"),
+        (
+            {"tp": 8, "dcp": 8, "dp": 2, "model_type": "glm_moe_dsa"},
+            "does not support DCP",
+        ),
         ({"pcp": 2}, "does not support PCP"),
         ({"dp": 2, "dp_local": 1}, "only within one host"),
         ({"tp": 1.5}, "tensor_parallel_size must be an integer"),
@@ -128,11 +136,102 @@ def test_mp_config_rejects_unsupported_topologies(kwargs, message):
         deployment._validate_mp_config(_config(**kwargs))
 
 
+def _with_dspark_draft(config, arch):
+    """`config` with a DSpark draft of `arch` (a GQA, so MHA-family, stack): the
+    released sliding-window draft, whose KV a Kimi target keeps in its window
+    ring, or a GQA draft that keeps its own paged pool."""
+    config.kv_cache_block_size = 64
+    config.dspark = SimpleNamespace(draft_window_state=False)
+    config.speculative_config = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=5,
+        draft_kv_dtype="fp8",
+        draft_model_hf_config=SimpleNamespace(
+            architectures=[arch],
+            model_type="qwen3",
+            num_hidden_layers=5,
+            num_key_value_heads=16,
+            num_attention_heads=96,
+            hidden_size=7168,
+            head_dim=64,
+            sliding_window=2048,
+        ),
+    )
+    return config
+
+
+def test_k3_dcp8_admits_the_ring_draft_and_refuses_a_paged_pool_draft(monkeypatch):
+    """lmcache_mp at K3 TP8/DCP8 takes a draft whose KV rides the KDA state
+    slot (no PAGE region of its own) and refuses one that adds paged regions."""
+    import atom.config
+    from atom.spec_decode.draft_kv import draft_owns_paged_kv_pool
+
+    # aiter's fp8 dtype, without aiter.
+    monkeypatch.setattr(
+        atom.config, "kv_cache_torch_dtype", lambda d: torch.float8_e4m3fn
+    )
+
+    def k3(arch):
+        return _with_dspark_draft(
+            _config(model_type="kimi_linear", tp=8, dcp=8, kv_lora_rank=512), arch
+        )
+
+    ring = k3("K3DSparkGQASWAModel")
+    assert not draft_owns_paged_kv_pool(ring)
+    assert deployment._validate_mp_config(ring) == (8, 1)
+    pooled = k3("K3DSparkGQAModel")
+    assert draft_owns_paged_kv_pool(pooled)
+    with pytest.raises(NotImplementedError, match="does not support DCP"):
+        deployment._validate_mp_config(pooled)
+    # A paged-pool draft also keeps an MLA target's PAGE object from counting
+    # as TP-replicated (its regions are per-rank shards).
+    glm = _config(model_type="glm_moe_dsa", tp=8, kv_lora_rank=512)
+    assert deployment._config_has_fully_replicated_tp_pages(glm)
+    assert not deployment._config_has_fully_replicated_tp_pages(
+        _with_dspark_draft(glm, "K3DSparkGQAModel")
+    )
+
+
 def test_mp_config_accepts_arbitrary_model_type():
     assert deployment._validate_mp_config(_config(model_type="ordinary_mha")) == (
         2,
         1,
     )
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["glm", "k3"])
+def test_dcp8_keeps_shards_and_uses_global_block_boundaries(monkeypatch, nested):
+    config = _config(model_type="glm_moe_dsa", tp=8, dcp=8, kv_lora_rank=512)
+    config.kv_cache_block_size = 64
+    config.dcp_config = SimpleNamespace(interleave_size=1)
+    if nested:
+        config.hf_config = SimpleNamespace(
+            model_type="kimi_k31",
+            text_config=SimpleNamespace(model_type="kimi_linear", kv_lora_rank=512),
+        )
+    assert deployment._validate_mp_config(config) == (8, 1)
+    adapter_module = types.ModuleType("lmcache.integration.atom")
+    adapter_module.AtomMPParallelConfig = lambda **kwargs: SimpleNamespace(**kwargs)
+    monkeypatch.setitem(sys.modules, "lmcache.integration.atom", adapter_module)
+    strategies = [deployment._parallel_strategy(config, rank) for rank in range(8)]
+    assert {s.world_size for s in strategies} == {8}
+    assert {s.worker_id for s in strategies} == set(range(8))
+
+    worker = mp_worker.LMCacheMPConnector(config)
+    assert worker.block_size == 512
+    req = LMCacheReqMeta(req_id=1, token_ids=list(range(1536)), block_ids=[7, 3, 9])
+    assert worker._block_slice(req, 0, 1536) == [7, 3, 9]
+    assert worker._block_slice(req, 512, 1024) == [3]
+    with pytest.raises(ValueError, match="align"):
+        worker._block_slice(req, 64, 512)
+
+    extra = config.kv_transfer_config["kv_connector_extra_config"]
+    extra["lmcache.mp.tp_rank_collapse"] = True
+    with pytest.raises(ValueError, match="discard DCP shards"):
+        deployment._tp_replication_factor(config)
+    config.dcp_config.interleave_size = 3
+    with pytest.raises(ValueError, match="divisible by DCP interleave"):
+        deployment._validate_mp_config(config)
 
 
 @pytest.mark.parametrize(
@@ -188,11 +287,13 @@ def test_mp_config_rejects_engine_driven_transfer(monkeypatch):
         ({}, " AuTo ", "auto"),
     ],
 )
+@pytest.mark.parametrize("dcp", [1, 8])
 def test_worker_adapter_normalizes_transfer_mode(
     monkeypatch,
     extra,
     environment_mode,
     expected,
+    dcp,
 ):
     class AtomMPParallelConfig:
         def __init__(self, **kwargs):
@@ -211,9 +312,12 @@ def test_worker_adapter_normalizes_transfer_mode(
         deployment, "_model_namespace", lambda _config, **_kwargs: "test"
     )
 
-    adapter = deployment._make_worker_adapter(_config(extra=extra), rank=1)
+    adapter = deployment._make_worker_adapter(
+        _config(extra=extra, model_type="glm_moe_dsa", tp=8, dcp=dcp), rank=1
+    )
 
     assert adapter.transfer_mode == expected
+    assert adapter.block_size == 4 * dcp
 
 
 def test_parallel_strategy_keeps_every_tp_rank(monkeypatch):
@@ -287,8 +391,8 @@ def test_parallel_strategy_collapses_fully_replicated_mla(monkeypatch):
 
 
 def test_auto_rank_collapse_is_off_for_a_draft_with_its_own_pool(monkeypatch):
-    """A DSpark draft whose backend owns a KV pool appends per-rank PAGE
-    regions, so a replicated MLA target no longer collapses."""
+    """A DSpark draft whose attention family is in `DRAFT_POOL_FAMILIES` appends
+    per-rank PAGE regions, so a replicated MLA target no longer collapses."""
     from atom.utils import selector
 
     owns_pool = {"value": True}
@@ -356,12 +460,13 @@ def test_tp_rank_collapse_can_be_disabled_and_rejects_bad_values():
 
 
 @pytest.mark.parametrize(
-    ("kv_lora_rank", "expected_readers"),
-    [(None, 1), (512, 8)],
+    ("kv_lora_rank", "dcp", "expected_readers"),
+    [(None, 1, 1), (512, 1, 8), (512, 8, 1)],
 )
 def test_scheduler_reserves_locks_for_every_collapsed_tp_reader(
     monkeypatch,
     kv_lora_rank,
+    dcp,
     expected_readers,
 ):
     @dataclass(frozen=True)
@@ -389,11 +494,12 @@ def test_scheduler_reserves_locks_for_every_collapsed_tp_reader(
     )
 
     adapter = mp_scheduler._make_scheduler_adapter(
-        _config(tp=8, kv_lora_rank=kv_lora_rank)
+        _config(model_type="glm_moe_dsa", tp=8, dcp=dcp, kv_lora_rank=kv_lora_rank)
     )
     key = adapter._create_key([], 0, 0, "req", None)
 
     assert key.num_kv_readers == expected_readers
+    assert adapter.block_size == 4 * dcp
 
 
 @dataclass(frozen=True)
@@ -546,6 +652,21 @@ def test_model_namespace_reuses_generic_page_namespace(monkeypatch):
     assert calls == [(config, cfg, 4)]
 
 
+def test_dcp_mp_namespace_separates_interleave_and_dcp1(monkeypatch):
+    monkeypatch.setattr(deployment.offcfg, "build_lmcache_config", lambda _: object())
+    monkeypatch.setattr(
+        deployment.offcfg, "build_page_namespace", lambda *_: "same-page-namespace"
+    )
+    config = _config(model_type="glm_moe_dsa", tp=8, dcp=8)
+    namespaces = []
+    for interleave in (1, 2, 4):
+        config.dcp_config = SimpleNamespace(interleave_size=interleave)
+        namespaces.append(deployment._model_namespace(config))
+    config.decode_context_parallel_size = 1
+    namespaces.append(deployment._model_namespace(config))
+    assert len(set(namespaces)) == 4
+
+
 def test_dp_replicas_share_model_namespace_but_not_request_sessions(monkeypatch):
     cfg = object()
     monkeypatch.setattr(deployment.offcfg, "build_lmcache_config", lambda _kvc: cfg)
@@ -648,11 +769,7 @@ def test_build_cache_views_groups_opaque_layouts():
 
 
 def test_build_cache_views_publishes_float8_pages_as_raw_bytes():
-    fp8 = getattr(torch, "float8_e4m3fn", None)
-    if fp8 is None:
-        pytest.skip("torch build has no float8_e4m3fn")
-
-    page = torch.empty((2, 4, 32), dtype=fp8)
+    page = torch.empty((2, 4, 32), dtype=torch.float8_e4m3fn)
     page.view(torch.uint8).copy_(
         torch.arange(page.numel(), dtype=torch.uint8).reshape(page.shape)
     )
@@ -1662,6 +1779,7 @@ def test_worker_pre_submit_drops_are_immediately_terminal(
         _step_event(worker),
     )
 
+    _settle(worker)
     output = worker.get_finished()
 
     assert output.failed_loading == {load_operation}
@@ -2279,11 +2397,13 @@ def test_registers_multiple_layouts_as_views_of_one_engine_group(
 
 
 @pytest.mark.parametrize(("rank", "is_writer"), [(0, True), (3, False)])
+@pytest.mark.parametrize("dcp", [1, 8])
 def test_registration_collapses_only_backend_declared_tp_replicas(
     fake_lmcache_modules,
     monkeypatch,
     rank,
     is_writer,
+    dcp,
 ):
     aiter = types.ModuleType("aiter")
     aiter.__path__ = []
@@ -2301,15 +2421,18 @@ def test_registration_collapses_only_backend_declared_tp_replicas(
         "_make_worker_adapter",
         lambda _config, _rank: adapter,
     )
-    worker = mp_worker.LMCacheMPConnector(_config(tp=8, kv_lora_rank=512))
+    config = _config(model_type="glm_moe_dsa", tp=8, dcp=dcp, kv_lora_rank=512)
+    adapter.lmcache_tokens_per_chunk = 4 * dcp * 2
+    worker = mp_worker.LMCacheMPConnector(config)
     worker.register_kv_caches(
         {},
-        transfer_tensors=_transfer_tensors(tp_replication_factor=8),
+        transfer_tensors=_transfer_tensors(tp_replication_factor=8 if dcp == 1 else 1),
         num_blocks=2,
     )
 
-    assert worker._is_kv_writer is is_writer
+    assert worker._is_kv_writer is (is_writer or dcp > 1)
     assert adapter.registered is not None
+    assert all(group.tokens_per_block == 4 * dcp for group in adapter.groups)
 
 
 def test_registration_rejects_rank_collapse_without_backend_declaration(
@@ -2405,18 +2528,18 @@ def test_pages_are_read_only_through_the_derived_lists():
         transfer.block_tensor_views.append(transfer.block_tensor_views[0])
 
 
-def test_merge_pages_appends_a_draft_and_takes_the_gcd_replication():
+def test_merging_a_draft_appends_its_pages_and_takes_the_gcd_replication():
     target = KVTransferTensors(
         pages=[page_region(torch.zeros(2, 4, dtype=torch.uint8), semantic_role="t")],
         tp_replication_factor=8,
     )
-    target.merge_pages(KVTransferTensors(tp_replication_factor=1))
+    target.merge_pages_and_slot_regions(KVTransferTensors(tp_replication_factor=1))
     assert target.tp_replication_factor == 8  # nothing merged, nothing changes
     draft = KVTransferTensors(
         pages=[page_region(torch.zeros(2, 2, dtype=torch.uint8), semantic_role="d")],
         tp_replication_factor=1,
     )
-    target.merge_pages(draft)
+    target.merge_pages_and_slot_regions(draft)
     assert [r.semantic_role for r in target.block_regions] == ["t", "d"]
     assert len(target.block_tensor_views) == 2
     assert target.tp_replication_factor == 1

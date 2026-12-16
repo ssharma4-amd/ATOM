@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """Where a checkpoint image's bytes land in the MLA paged pool.
 
@@ -10,10 +11,11 @@ arithmetic over the runner's KV pool, so they live in
 members reach neither aiter nor the rest of atom -- and are tested here,
 directly, on the non-GPU runner.
 
-This is deliberately split out of `test_kda_checkpoint_slot_copy.py`: that file
-`importorskip`s the K3/GDN builder modules (they import aiter at load), so on a
-CI runner without aiter the *whole* module is skipped, and these PAGE-unit tests
--- the ones that decide where every checkpoint byte goes -- never ran there. The
+This is deliberately split out of `tests/gpu/test_kda_checkpoint_slot_copy.py`:
+that file imports the K3/GDN builder modules (they import aiter at load), so it
+runs only in the GPU suite, and these PAGE-unit tests -- the ones that decide
+where every checkpoint byte goes -- belong in the CPU suite, which every change
+runs. The
 builder mixes `PageUnitGeometryMixin` in over `GDNStateMixin`, so what runs here
 is the shipped arithmetic.
 """
@@ -149,6 +151,58 @@ class TestPageUnitAddressesAreArithmetic:
 
         stub.model_runner.kv_cache = torch.zeros_like(stub.model_runner.kv_cache)
         assert stub._page_unit_regions() is not first
+
+
+@pytest.mark.parametrize("fp4", [False, True])
+def test_sparse_page_units_include_every_index_plane(fp4):
+    from atom.model_ops.attentions.mla_kv_pool import MlaKvPool
+
+    pool = MlaKvPool(
+        layers=3,
+        block_size=64,
+        entry_dim=576,
+        kv_dtype=torch.uint8,
+        index_layers=2,
+        index_rows_per_block=64,
+        index_dim=144,
+        index_dtype=torch.uint8,
+        index_head_dim=128,
+        index_fp4=fp4,
+        index_layout="mfma",
+    )
+    pool.allocate(5, "cpu")
+
+    class Geometry(PageUnitGeometryMixin):
+        def _page_unit_index_cache(self):
+            return tuple(pool.index.view(field.name) for field in pool.index.fields)
+
+    geometry = Geometry()
+    geometry.kv_pool = pool
+    spec = SimpleNamespace(page_unit_bytes=pool.entry_bytes)
+    geometry.model_runner = SimpleNamespace(
+        block_size=64, state_runtime=SimpleNamespace(checkpoint_spec=spec)
+    )
+    units = [3, 1]
+    regions = pool.region_tensors()
+    sizes = geometry._page_unit_stream_sizes(len(units))
+    views = geometry.page_unit_views(units)
+    expected = [tensor[unit] for unit in units for _, tensor in regions]
+    assert sizes.sum() == len(units) * pool.entry_bytes
+    assert [view.data_ptr() for view in views] == [view.data_ptr() for view in expected]
+    assert [view.numel() * view.element_size() for view in views] == sizes.tolist()
+    assert geometry._page_unit_bases([units])[0].tolist() == [
+        view.data_ptr() for view in expected
+    ]
+    cached = geometry._page_unit_regions()
+    assert geometry._page_unit_regions() is cached
+    pool.allocate(4, "cpu")
+    assert geometry._page_unit_regions() is not cached
+    # End inside the final index plane, including a partial scale plane in FP4.
+    spec.image_bytes = pool.entry_bytes - 7
+    assert (
+        sum(v.numel() * v.element_size() for v in geometry.page_unit_views([2]))
+        == spec.image_bytes
+    )
 
 
 class TestPageUnitViewsNameTheSameBytes:

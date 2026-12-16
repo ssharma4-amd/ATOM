@@ -33,7 +33,7 @@ from atom.models.glm52.mono.kernels.geometry_config import (
     validate_shard,
 )
 from atom.models.glm52.mono.kernels.kernel import build_glm5_monokernel
-from atom.models.glm52.mono.kernels.layout import INDEX_ALIGNED_DIM, INDEX_DIM, INDEX_TILE, layout, stage_tasks
+from atom.models.glm52.mono.kernels.layout import INDEX_ALIGNED_DIM, INDEX_DIM, INDEX_TILE, layout, stage_tasks, uv_by_head
 from atom.models.glm52.mono.kernels.geometry import WAVES as MONO_WAVES
 from atom.models.glm52.mono.kernels.geometry import TL_COLS
 from atom.mono.weights.packing import (
@@ -53,13 +53,20 @@ __all__ = ["Glm5MonoKernel"]
 
 
 def prepare_glm5_weights(W: LayerWeights, attention_weight: AttentionWeight | str) -> dict[str, torch.Tensor]:
-    """Pack one layer once for every graph bucket using it."""
+    """Pack one layer once for every graph bucket using it.
+
+    Projections the kernel does not read in place are packed from row-major
+    copies the weight mapping staged in ``W.t``; once packed, those copies are
+    popped from ``W.t``, so a prepared layer holds only the packed form (the
+    layer op overlays the packed tensors on ``W.t``)."""
 
     t = W.t
     expert_mxfp4 = t["w_ug"].dtype is torch.uint8
     moe_mode = MoeMode.A16W4 if expert_mxfp4 else MoeMode.W8A8
     profile = replace(W.config, attention_weight=AttentionWeight(attention_weight))
-    if profile.attention_weight is AttentionWeight.FP8_PTPC:
+    # production's own projections, read in place
+    in_place = profile.attention_weight in (AttentionWeight.FP8_PTPC, AttentionWeight.BF16_ABSORB_FP8)
+    if in_place:
         attention = {
             "w_qkv_a": t["w_qkv_a"],
             "w_q_b": t["w_q_b"],
@@ -82,36 +89,42 @@ def prepare_glm5_weights(W: LayerWeights, attention_weight: AttentionWeight | st
         packed = attention
         packed["w_r"] = pack_bf16(t["w_r"])
         packed.update(dict(zip(("w_ug", "s_ug", "w_dn", "s_dn"), prepare_mxfp4_expert_storage(W, canonical=False))))
-        return packed
-    if profile.attention_weight is AttentionWeight.FP8_PTPC:
-        raise ValueError("PTPC attention currently requires ATOM expert storage")
-    packed = pack_layer_weights(
-        t,
-        moe_mode,
-        profile,
-        mxfp4_weight_layout=Mxfp4WeightLayout.NATIVE,
-        mxfp4_scale_layout=Mxfp4ScaleLayout.NATIVE,
-        router_weight_layout=RouterWeightLayout.NATIVE,
-        attention_only=expert_mxfp4,
-    )
-    if expert_mxfp4:
-        packed["w_r"] = pack_bf16(t["w_r"])
-        for weight, scale in (("w_ug", "s_ug"), ("w_dn", "s_dn")):
-            q, scales = t[weight], t[scale]
-            if weight == "w_ug":
-                # Preserve the native-storage optimization: eight gate/up row
-                # pairs form one contiguous MFMA tile at either TP geometry.
-                def pair_rows(value):
-                    experts, rows, cols = value.shape
-                    return (
-                        value.reshape(experts, 2, W.config.inter // 8, 8, cols)
-                        .permute(0, 2, 1, 3, 4)
-                        .reshape(experts, rows, cols)
-                    )
+    elif in_place:
+        raise ValueError(f"{profile.attention_weight.value} attention currently requires ATOM expert storage")
+    else:
+        packed = pack_layer_weights(
+            t,
+            moe_mode,
+            profile,
+            mxfp4_weight_layout=Mxfp4WeightLayout.NATIVE,
+            mxfp4_scale_layout=Mxfp4ScaleLayout.NATIVE,
+            router_weight_layout=RouterWeightLayout.NATIVE,
+            attention_only=expert_mxfp4,
+        )
+        if expert_mxfp4:
+            packed["w_r"] = pack_bf16(t["w_r"])
+            for weight, scale in (("w_ug", "s_ug"), ("w_dn", "s_dn")):
+                q, scales = t[weight], t[scale]
+                if weight == "w_ug":
+                    # Preserve the native-storage optimization: eight gate/up row
+                    # pairs form one contiguous MFMA tile at either TP geometry.
+                    def pair_rows(value):
+                        experts, rows, cols = value.shape
+                        return (
+                            value.reshape(experts, 2, W.config.inter // 8, 8, cols)
+                            .permute(0, 2, 1, 3, 4)
+                            .reshape(experts, rows, cols)
+                        )
 
-                q, scales = pair_rows(q), pair_rows(scales)
-            packed[weight] = pack_mxfp4(q)
-            packed[scale] = pack_mxfp4_scale_tiles(scales)
+                    q, scales = pair_rows(q), pair_rows(scales)
+                packed[weight] = pack_mxfp4(q)
+                packed[scale] = pack_mxfp4_scale_tiles(scales)
+    if not in_place:
+        # The row-major projections staged for packing. W_UK / W_UV stay: they
+        # are production's own tensors (views, nothing to free), and the build
+        # reads their shapes.
+        for name in ("w_qkv_a", "w_q_b", "w_o"):
+            t.pop(name)
     return packed
 
 
@@ -227,11 +240,14 @@ class Glm5MonoKernel:
         # The schedule is fixed, not configurable. Each of these was measured
         # against the alternative and the loser is gone rather than switched
         # off: the shared-expert hoist (-0.94% at S=12), the head-group merge
-        # (-2.47% at S=12, -0.21% at S=6) and a 6-sample qkv_a tile (-1.81% at
-        # S=6, -0.87% at S=12), all bit-exact against the schedule they
-        # replace. Deduplicating the routed MoE measured 7.5% / 2.7% SLOWER and
-        # prefetching more than one `ug` sample measured flat, so neither is
-        # here at all.
+        # (-2.47% at S=12, -0.21% at S=6), a 6-sample qkv_a tile against the
+        # 4-sample one (-1.81% at S=6, -0.87% at S=12), and an 8-sample tile
+        # at exactly S=8 on block-FP8 attention at TP8 outside the in-launch
+        # indexer, where it reads the weight once (``qkv_sample_tile_for``;
+        # the one build it was measured in), all bit-exact against the
+        # schedule they replace. Deduplicating the routed MoE measured 7.5% /
+        # 2.7% SLOWER and prefetching more than one `ug` sample measured flat,
+        # so neither is here at all.
         t = W.t
         self.expert_mxfp4 = t["w_ug"].dtype is torch.uint8
         self.atom_experts = (
@@ -286,6 +302,7 @@ class Glm5MonoKernel:
             npes=npes,
             inter=W.config.inter,
             split_head_merge=W.heads // MONO_WAVES > 1,
+            uv_by_head=uv_by_head(samples, dcp_size),
         )
         n_tasks = sum(n for _, n in self.stages)
         if with_indexer:
@@ -385,9 +402,9 @@ class Glm5MonoKernel:
             native_fp4_mfma=native_fp4_mfma,
             rope_dtype=rope_dtype,
             uv_scale_rows=(
-                128
-                if self.attention_weight in (AttentionWeight.BF16, AttentionWeight.FP8_PTPC)
-                else W.t["w_uv"].shape[0] // W.t["s_uv"].shape[0]
+                W.t["w_uv"].shape[0] // W.t["s_uv"].shape[0]
+                if self.attention_weight is AttentionWeight.FP8_BLOCK128
+                else 128
             ),
             indexer_cp=indexer_cp,
         )

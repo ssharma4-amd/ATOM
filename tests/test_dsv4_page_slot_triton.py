@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
+from aiter_stub import importable
 
 from atom.kv_transfer.disaggregation.types import KVTransferRegion
 from atom.kv_transfer.offload.hybrid.dsv4.codec import (
@@ -20,7 +22,7 @@ from atom.kv_transfer.offload.hybrid.dsv4.codec import (
 )
 
 _TRITON_MODULE_NAME = "atom.kv_transfer.offload.hybrid.dsv4.triton_page_slot"
-_REAL_TRITON_AVAILABLE = importlib.util.find_spec("triton") is not None
+_REAL_TRITON_AVAILABLE = importable("triton")
 _CPU_CONTRACT_MODULE = None
 
 
@@ -368,7 +370,7 @@ def test_triton_wrapper_only_enqueues_on_the_supplied_stream(
     assert calls[4][0] == "kernel"
     assert calls[5] == ("stream-exit", stream)
     _, kernel_args, kernel_kwargs = calls[4]
-    assert kernel_args == (
+    expected_args = (
         buffer,
         "device-ids",
         "region-base",
@@ -386,6 +388,11 @@ def test_triton_wrapper_only_enqueues_on_the_supplied_stream(
         "TILE": triton_page_slot.TILE_BYTES,
         "num_warps": 8,
     }
+    if wrapper_name == "scatter_region_items":
+        # The chunk stride is a runtime argument, so no new specialization.
+        expected_args += (10,)
+        expected_kwargs.update(ITEMS_PER_CHUNK=1)
+    assert kernel_args == expected_args
     assert kernel_kwargs == expected_kwargs
 
 
@@ -432,144 +439,3 @@ def test_region_plan_tiles_boundary_sized_units_without_gaps(
     assert plan.tile_output_offset.tolist() == expected_offsets
     assert plan.tile_valid_bytes.tolist() == expected_valid
     assert sum(expected_valid) == unit_bytes
-
-
-def _gpu_region(
-    tensor: torch.Tensor,
-    unit_bytes: int,
-    *,
-    reverse_indexed: bool,
-) -> KVTransferRegion:
-    return KVTransferRegion(
-        base_addr=tensor.data_ptr(),
-        total_bytes=tensor.numel(),
-        unit_bytes=unit_bytes,
-        reverse_indexed=reverse_indexed,
-    )
-
-
-def _forward_slice(tensor: torch.Tensor, unit_bytes: int, item_id: int):
-    start = item_id * unit_bytes
-    return tensor[start : start + unit_bytes]
-
-
-def _reverse_slice(tensor: torch.Tensor, unit_bytes: int, item_id: int):
-    start = tensor.numel() - (item_id + 1) * unit_bytes
-    return tensor[start : start + unit_bytes]
-
-
-@pytest.mark.parametrize("unit_bytes", [1023, 1024, 1025, 2049])
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not _REAL_TRITON_AVAILABLE,
-    reason="requires a real CUDA/HIP device and Triton",
-)
-def test_page_region_tile_boundaries_round_trip_on_gpu(unit_bytes: int):
-    device = torch.device("cuda", torch.cuda.current_device())
-    source_cpu = torch.arange(2 * unit_bytes, dtype=torch.int64).to(torch.uint8)
-    source = source_cpu.to(device)
-    codec = DSV4PageSlotCodec(
-        [_gpu_region(source, unit_bytes, reverse_indexed=False)],
-        [],
-        num_blocks=2,
-        num_slots=0,
-        device=device,
-    )
-    staging = torch.empty(unit_bytes, dtype=torch.uint8, device=device)
-    plan = codec.page_plan([1])
-
-    codec.gather(plan, staging)
-    torch.cuda.synchronize(device)
-    assert torch.equal(staging.cpu(), source_cpu[unit_bytes:])
-
-    expected = staging.clone()
-    source[unit_bytes:].zero_()
-    codec.scatter(expected, plan)
-    torch.cuda.synchronize(device)
-    assert torch.equal(source.cpu(), source_cpu)
-
-
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not _REAL_TRITON_AVAILABLE,
-    reason="requires a real CUDA/HIP device and Triton for the round trip",
-)
-def test_page_slot_non_default_stream_gather_scatter_round_trip():
-    importlib.import_module(_TRITON_MODULE_NAME)
-    device = torch.device("cuda", torch.cuda.current_device())
-    stream = torch.cuda.Stream(device=device)
-    page_a_cpu = torch.arange(21, dtype=torch.uint8) + 1
-    page_b_cpu = torch.arange(15, dtype=torch.uint8) + 41
-    slot_a_cpu = torch.arange(20, dtype=torch.uint8) + 81
-    slot_b_cpu = torch.arange(14, dtype=torch.uint8) + 121
-
-    with torch.cuda.stream(stream):
-        page_a = page_a_cpu.to(device)
-        page_b = page_b_cpu.to(device)
-        slot_a = slot_a_cpu.to(device)
-        slot_b = slot_b_cpu.to(device)
-        codec = DSV4PageSlotCodec(
-            [
-                _gpu_region(page_a, 7, reverse_indexed=False),
-                _gpu_region(page_b, 5, reverse_indexed=False),
-            ],
-            [
-                _gpu_region(slot_a, 6, reverse_indexed=True),
-                _gpu_region(slot_b, 4, reverse_indexed=True),
-            ],
-            num_blocks=3,
-            num_slots=3,
-            device=device,
-            slot_region_roles=("dsv4.main_kv.nope", "dsv4.main_kv.rope"),
-        )
-        page_plan = codec.page_plan([2, 0], buffer_offset=9)
-        slot_plan = codec.slot_plan(
-            1,
-            buffer_offset=page_plan.required_buffer_bytes,
-        )
-        staging = torch.full(
-            (slot_plan.required_buffer_bytes,),
-            0xEE,
-            dtype=torch.uint8,
-            device=device,
-        )
-        codec.gather(page_plan, staging, stream=stream)
-        codec.gather(slot_plan, staging, stream=stream)
-    stream.synchronize()
-
-    expected_payload = torch.cat(
-        [
-            _forward_slice(page_a_cpu, 7, 2),
-            _forward_slice(page_b_cpu, 5, 2),
-            _forward_slice(page_a_cpu, 7, 0),
-            _forward_slice(page_b_cpu, 5, 0),
-            _reverse_slice(slot_a_cpu, 6, 1),
-            _reverse_slice(slot_b_cpu, 4, 1),
-        ]
-    )
-    assert torch.equal(staging[9:].cpu(), expected_payload)
-
-    with torch.cuda.stream(stream):
-        page_a.zero_()
-        page_b.zero_()
-        slot_a.zero_()
-        slot_b.zero_()
-        codec.scatter(staging, page_plan, stream=stream)
-        codec.scatter(staging, slot_plan, stream=stream)
-    stream.synchronize()
-
-    expected_page_a = torch.zeros_like(page_a_cpu)
-    expected_page_b = torch.zeros_like(page_b_cpu)
-    expected_slot_a = torch.zeros_like(slot_a_cpu)
-    expected_slot_b = torch.zeros_like(slot_b_cpu)
-    for block_id in (2, 0):
-        _forward_slice(expected_page_a, 7, block_id).copy_(
-            _forward_slice(page_a_cpu, 7, block_id)
-        )
-        _forward_slice(expected_page_b, 5, block_id).copy_(
-            _forward_slice(page_b_cpu, 5, block_id)
-        )
-    _reverse_slice(expected_slot_a, 6, 1).copy_(_reverse_slice(slot_a_cpu, 6, 1))
-    _reverse_slice(expected_slot_b, 4, 1).copy_(_reverse_slice(slot_b_cpu, 4, 1))
-    assert torch.equal(page_a.cpu(), expected_page_a)
-    assert torch.equal(page_b.cpu(), expected_page_b)
-    assert torch.equal(slot_a.cpu(), expected_slot_a)
-    assert torch.equal(slot_b.cpu(), expected_slot_b)

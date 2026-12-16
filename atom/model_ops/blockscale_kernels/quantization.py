@@ -1,4 +1,8 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -15,9 +19,13 @@ FP8_MAX = tl.constexpr(torch.finfo(FP8_DTYPE).max)
 FP8_TL_DTYPE = tl.constexpr(
     tl.float8e4b8 if FP8_DTYPE is torch.float8_e4m3fnuz else tl.float8e4nv
 )
+# FNUZ has one NaN (0x80); OCP E4M3's NaN keeps the sign (0x7f / 0xff)
+FP8_FNUZ = tl.constexpr(FP8_DTYPE is torch.float8_e4m3fnuz)
 # The amax floor of every FP8 activation quant: aiter's MoE input quant's, so
-# one model's quant sites all agree
-AMAX_FLOOR = tl.constexpr(1e-10)
+# one model's quant sites all agree; ``AMAX_FLOOR_VALUE`` is the same floor
+# as a plain float, for callers outside Triton
+AMAX_FLOOR_VALUE = 1e-10
+AMAX_FLOOR = tl.constexpr(AMAX_FLOOR_VALUE)
 
 
 @triton.jit
@@ -32,6 +40,42 @@ def pow2_reciprocal(code):
     as the division by the scale does; a code past the finite range (an Inf
     amax) gives 0, which multiplies as the division by Inf does."""
     return (tl.maximum(254 - code.to(tl.int32), 0) << 23).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def fp8_e8m0_group_scale(amax):
+    """(E8M0 byte, quant multiplier) for a group amax, as aiter's
+    ``per_1x128_e8m0_quant``: RoundUp of ``max(amax, AMAX_FLOOR) / FP8_MAX``,
+    capped at 254 like ``mxfp8_cap_scale`` (2**127; an Inf group). Byte 254
+    multiplies by the subnormal 2**-127, not `pow2_reciprocal`'s 0."""
+    code = tl.minimum(
+        ceil_pow2_code(tl.maximum(amax, AMAX_FLOOR) * (1.0 / FP8_MAX)), 254
+    )
+    return code.to(tl.uint8), tl.where(code < 254, pow2_reciprocal(code), 2.0**-127)
+
+
+@functools.cache
+def fp8_cast_saturates_inf() -> bool:
+    """Whether Triton's FP32 -> FP8 cast may saturate an Inf to FP8_MAX on the
+    live GPU, where aiter's quant writes NaN. Measured: gfx950's
+    ``v_cvt_scalef32_pk_fp8_f32`` does, gfx1250's ``v_cvt_scalef32_pk8_fp8_f32``
+    does not. Off gfx1250 the NaN is written explicitly (correct either way)."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return get_gfx_runtime() != "gfx1250"
+
+
+@triton.jit
+def fp8_inf_as_nan(x):
+    """``x`` (f32, finite values within FP8_MAX) as FP8, an Inf as the NaN aiter's
+    convert writes, for an arch whose cast saturates it (fp8_cast_saturates_inf)."""
+    q = x.to(FP8_TL_DTYPE).to(tl.uint8, bitcast=True)
+    if FP8_FNUZ:
+        nan = tl.full(q.shape, 0x80, tl.uint8)
+    else:
+        nan = (((x.to(tl.uint32, bitcast=True) >> 24) & 0x80) | 0x7F).to(tl.uint8)
+    q = tl.where(tl.abs(x) == float("inf"), nan, q)
+    return q.to(FP8_TL_DTYPE, bitcast=True)
 
 
 @triton.jit
@@ -98,6 +142,33 @@ def quantize_fp8_kernel(X, Y, S, SIZE, DEQUANT: tl.constexpr):
     else:
         tl.store(Y + offsets, q, offsets < SIZE)
         tl.store(S + groups, code.to(tl.uint8), groups < SIZE // 32)
+
+
+@triton.jit
+def quantize_fp8_taps_kernel(X0, X1, X2, SX0, SX1, SX2, Y, S, TAPW: tl.constexpr):
+    # `quantize_fp8_kernel` over the row-wise concatenation of three
+    # [rows, TAPW] taps (V4.1 DSpark's), read in place: the same 1024-element
+    # tiles and the same group math (`fp8_groups`), so the output matches
+    # quantizing the concatenated tensor bit for bit.
+    # TAPW is a multiple of 1024, so a tile never straddles a row or a tap.
+    BPT: tl.constexpr = TAPW // 1024
+    pid = tl.program_id(0)
+    row = pid // (3 * BPT)  # 3 == blockscale.FP8_TAPS (X0..X2)
+    blk = pid % (3 * BPT)
+    tap = blk // BPT
+    col = (blk % BPT) * 1024
+    if tap == 0:
+        src = X0 + row.to(tl.int64) * SX0
+    elif tap == 1:
+        src = X1 + row.to(tl.int64) * SX1
+    else:
+        src = X2 + row.to(tl.int64) * SX2
+    lanes = tl.arange(0, 32)[:, None] * 32 + tl.arange(0, 32)[None, :]
+    x = tl.load(src + col + lanes).to(tl.float32)
+    q, code, _ = fp8_groups(x)
+    groups = pid * 32 + tl.arange(0, 32)
+    tl.store(Y + groups[:, None] * 32 + tl.arange(0, 32)[None, :], q)
+    tl.store(S + groups, code.to(tl.uint8))
 
 
 @triton.jit

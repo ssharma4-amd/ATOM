@@ -1,12 +1,15 @@
 //! Where a worker's DP ranks publish KV events: ATOM serves them at
-//! `GET /kv_event_sources`, keyed by the global DP rank each publisher binds for.
+//! `GET /kv_event_sources`, keyed by the global DP rank each publisher binds for, and
+//! carries the same body in its gRPC GetServerInfo (`kv_event_sources_json`).
 
 use std::{collections::BTreeMap, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+use crate::kv_storage::OffloadReport;
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct KvEventSource {
     /// The ZMQ PUB endpoint; a wildcard host stands for the worker's own.
     pub endpoint: String,
@@ -14,6 +17,51 @@ pub struct KvEventSource {
     pub topic: String,
     /// Tokens per hashed block.
     pub block_size: u32,
+    /// The ZMQ ROUTER endpoint that replays recent batches, if the engine keeps them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_endpoint: Option<String>,
+    /// The store the engine offloads KV to, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offload: Option<OffloadReport>,
+    /// The shared device pool the rank's blocks live in, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_pool: Option<KvPoolReport>,
+}
+
+/// The device pool of a rank whose engine shares it, as ATOM reports its `umbp_pool`
+/// connector: the ranks whose pools are in one group copy the prefix they miss from each
+/// other's pools before they compute it. With the `ipc` transport a group is of one UMBP
+/// server; with `fabric` it spans the trays whose servers peer.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub struct KvPoolReport {
+    pub backend: String,
+    /// The UMBP server, as the engine reaches it on its node.
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub group: String,
+    /// How the pools of the group reach each other: `ipc` on one node, or `fabric` across
+    /// trays, each with its own `address`.
+    #[serde(default = "ipc")]
+    pub transport: String,
+    /// The share of the rank's blocks in the shared pool; the rest stay private.
+    #[serde(default = "whole")]
+    pub share_ratio: f64,
+    /// Whether the rank copies in what the other pools of its group hold.
+    #[serde(default = "always")]
+    pub fetch: bool,
+}
+
+fn ipc() -> String {
+    "ipc".into()
+}
+
+fn whole() -> f64 {
+    1.0
+}
+
+fn always() -> bool {
+    true
 }
 
 impl KvEventSource {
@@ -22,15 +70,20 @@ impl KvEventSource {
         let host = Url::parse(worker_url)
             .ok()
             .and_then(|url| url.host_str().map(str::to_string));
-        let bound = self.endpoint.strip_prefix("tcp://");
-        if let (Some(host), Some((bound_host, port))) =
-            (host, bound.and_then(|b| b.rsplit_once(':')))
-        {
-            if matches!(bound_host, "*" | "0.0.0.0" | "[::]") {
-                self.endpoint = format!("tcp://{host}:{port}");
-            }
+        if let Some(host) = host {
+            self.endpoint = reach(self.endpoint, &host);
+            self.replay_endpoint = self.replay_endpoint.map(|e| reach(e, &host));
         }
         self
+    }
+}
+
+/// `endpoint` with a wildcard host replaced by `host`.
+fn reach(endpoint: String, host: &str) -> String {
+    let bound = endpoint.strip_prefix("tcp://");
+    match bound.and_then(|b| b.rsplit_once(':')) {
+        Some(("*" | "0.0.0.0" | "[::]", port)) => format!("tcp://{host}:{port}"),
+        _ => endpoint,
     }
 }
 
@@ -52,6 +105,17 @@ pub async fn fetch(
         .map_err(|e| format!("{url}: {e}"))?;
     let sources = response.json().await.map_err(|e| format!("{url}: {e}"))?;
     parse(sources, base_url).map_err(|e| format!("{url}: {e}"))
+}
+
+/// Every rank's source in `body`, what `/kv_event_sources` answers, as the worker at
+/// `worker_url` reports them: an ATOM gRPC worker's GetServerInfo carries that body. An
+/// empty one, of a server that fills none in, names no source.
+pub fn from_body(body: &str, worker_url: &str) -> Result<BTreeMap<u32, KvEventSource>, String> {
+    if body.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let sources = serde_json::from_str(body).map_err(|e| e.to_string())?;
+    parse(sources, worker_url)
 }
 
 fn parse(
@@ -100,13 +164,26 @@ mod tests {
                 "tcp://127.0.0.1:5557",
             ),
             ("ipc:///tmp/kv_1", "http://10.1.2.3:8000", "ipc:///tmp/kv_1"),
+            // A gRPC worker's URL names its host as an HTTP worker's does.
+            (
+                "tcp://*:5557",
+                "grpc://10.1.2.3:9000",
+                "tcp://10.1.2.3:5557",
+            ),
+            (
+                "tcp://0.0.0.0:5558",
+                "grpc://[fd00::1]:9000",
+                "tcp://[fd00::1]:5558",
+            ),
         ] {
             let source = KvEventSource {
                 endpoint: endpoint.into(),
-                topic: String::new(),
-                block_size: 16,
+                replay_endpoint: Some(endpoint.into()),
+                ..Default::default()
             };
-            assert_eq!(source.resolve(worker).endpoint, want, "{endpoint}");
+            let source = source.resolve(worker);
+            assert_eq!(source.endpoint, want, "{endpoint}");
+            assert_eq!(source.replay_endpoint.as_deref(), Some(want), "{endpoint}");
         }
     }
 
@@ -114,16 +191,103 @@ mod tests {
     fn ranks_are_numbers_and_blocks_hold_tokens() {
         let sources = |body| parse(serde_json::from_value(body).unwrap(), "http://h:8000");
         let two = sources(json!({
-            "2": {"endpoint": "tcp://*:5559", "topic": "kv", "block_size": 16},
+            "2": {"endpoint": "tcp://*:5559", "topic": "kv", "block_size": 16, "replay_endpoint": "tcp://*:5602"},
             "3": {"endpoint": "tcp://*:5560", "block_size": 16},
         }))
         .unwrap();
         assert_eq!(two.keys().copied().collect::<Vec<_>>(), [2, 3]);
         assert_eq!(two[&2].endpoint, "tcp://h:5559");
         assert_eq!((two[&2].topic.as_str(), two[&3].topic.as_str()), ("kv", ""));
+        let replay = |rank| two[&rank].replay_endpoint.as_deref();
+        assert_eq!((replay(2), replay(3)), (Some("tcp://h:5602"), None));
         assert!(sources(json!({})).unwrap().is_empty());
+        // As ATOM reports a Mooncake Store; another backend's report lacks fields.
+        let offload = |offload| {
+            let source =
+                json!({"0": {"endpoint": "tcp://*:1", "block_size": 16, "offload": offload}});
+            sources(source)
+                .unwrap()
+                .remove(&0)
+                .unwrap()
+                .offload
+                .unwrap()
+        };
+        let store = offload(
+            json!({"backend": "mooncake_store", "masters": ["10.0.0.9:26051"],
+            "namespace": "atomkv1-5f0e3c9a2b7d41e6a8c3f1d2", "chunk_tokens": 256, "world": 8,
+            "min_load_tokens": 8192, "chain_check": "368bbb8bdb74a66c980c2a9762fef7fa"}),
+        );
+        assert_eq!(
+            (store.masters.len(), store.chunk_tokens, store.world),
+            (1, 256, 8)
+        );
+        let lmcache =
+            offload(json!({"backend": "lmcache", "chunk_tokens": 256, "min_load_tokens": 8192}));
+        assert_eq!(
+            (lmcache.backend.as_str(), lmcache.masters.len()),
+            ("lmcache", 0)
+        );
         let one = |rank: &str, block_size| json!({rank: {"endpoint": "tcp://*:1", "block_size": block_size}});
         assert!(sources(one("rank0", 16)).is_err());
         assert!(sources(one("0", 0)).is_err());
+    }
+
+    #[test]
+    fn a_body_reads_as_the_route_s_answer_and_an_empty_one_names_no_source() {
+        let body = r#"{"1": {"endpoint": "tcp://*:5558", "topic": "kv", "block_size": 16,
+            "kv_pool": {"backend": "umbp_pool", "group": "atom-5f0e3c9a2b7d41e6"}}}"#;
+        let sources = from_body(body, "grpc://10.1.2.3:9000").unwrap();
+        assert_eq!(sources.keys().copied().collect::<Vec<_>>(), [1]);
+        assert_eq!(sources[&1].endpoint, "tcp://10.1.2.3:5558");
+        // The rank's shared device pool is in the same body, and read as over HTTP.
+        let pool = sources[&1].kv_pool.as_ref().map(|pool| pool.group.as_str());
+        assert_eq!(pool, Some("atom-5f0e3c9a2b7d41e6"));
+        assert!(from_body("{}", "grpc://h:9000").unwrap().is_empty());
+        assert!(from_body("", "grpc://h:9000").unwrap().is_empty());
+        assert!(from_body("[]", "grpc://h:9000").is_err());
+        assert!(from_body(
+            r#"{"0": {"endpoint": "tcp://*:1", "block_size": 0}}"#,
+            "grpc://h:1"
+        )
+        .is_err());
+    }
+
+    /// A rank reports the device pool it shares; a field it leaves out is ATOM's default,
+    /// and a rank without a shared pool reports none.
+    #[test]
+    fn a_rank_reports_its_shared_device_pool() {
+        let pool_of = |pool| {
+            let source =
+                json!({"0": {"endpoint": "tcp://*:5557", "block_size": 16, "kv_pool": pool}});
+            let sources = parse(
+                serde_json::from_value(source).unwrap(),
+                "http://10.1.2.3:8000",
+            );
+            sources.unwrap().into_values().next().unwrap().kv_pool
+        };
+        let reported = pool_of(json!({"backend": "umbp_pool",
+            "address": "unix:///tmp/umbp-l1/server.sock", "group": "atom-5f0e3c9a2b7d41e6",
+            "share_ratio": 0.5, "fetch": false}));
+        let pool = KvPoolReport {
+            backend: "umbp_pool".into(),
+            address: "unix:///tmp/umbp-l1/server.sock".into(),
+            group: "atom-5f0e3c9a2b7d41e6".into(),
+            transport: "ipc".into(),
+            share_ratio: 0.5,
+            fetch: false,
+        };
+        assert_eq!(reported, Some(pool));
+        let fabric = pool_of(json!({"backend": "umbp_pool", "address": "10.0.0.10:29620",
+            "group": "v41:atom-5f0e3c9a2b7d41e6", "transport": "fabric"}));
+        assert_eq!(fabric.unwrap().transport, "fabric");
+        // A report from before the transport was in it is of an `ipc` pool.
+        let defaults = pool_of(json!({"backend": "umbp_pool"})).unwrap();
+        assert_eq!(defaults.transport, "ipc");
+        assert_eq!((defaults.share_ratio, defaults.fetch), (1.0, true));
+        assert_eq!(
+            (defaults.address.as_str(), defaults.group.as_str()),
+            ("", "")
+        );
+        assert_eq!(pool_of(json!(null)), None);
     }
 }
