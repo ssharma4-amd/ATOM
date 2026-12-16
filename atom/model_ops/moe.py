@@ -1304,6 +1304,7 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
         router=None,
+        output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if activation != ActivationType.Silu:
             raise ValueError(f"IQ2R does not support {activation} here")
@@ -1317,7 +1318,8 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
         shared = getattr(layer, "iq2r_shared", None)
         if x.shape[0] > self.fused_shared_tokens():
             shared = None
-        output = torch.empty_like(x)
+        if output is None:
+            output = torch.empty_like(x)
         iq2r_glm53_moe_out(
             x,
             layer.w13_weight,

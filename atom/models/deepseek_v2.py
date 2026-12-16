@@ -66,6 +66,7 @@ from atom.distributed.pcp_utils import (
 # shared with deepseek_v4. DeepseekV2MoE.forward dispatches via this op when
 # `_use_dual_stream` is True so torch.compile/Dynamo treats stream code as opaque.
 from atom.model_ops import module_dispatch_ops as _module_dispatch_ops  # noqa: F401
+from atom.model_ops import iq2r_overlap as _iq2r_overlap  # noqa: F401
 from atom.model_ops.activation import SiluAndMul
 from atom.model_ops.attention_mla import (
     MLAModules,
@@ -2387,6 +2388,9 @@ class DeepseekV2MLAAttention(nn.Module):
         )
 
 
+_IQ2R_PER_TOKEN = QuantType.per_Token.value
+
+
 class DeepseekV2DecoderLayer(nn.Module):
     def __init__(
         self,
@@ -2574,9 +2578,13 @@ class DeepseekV2DecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
+        iq2r_next_norm: RMSNorm | None = None,
     ) -> torch.Tensor:
         # Self Attention
-        if self.fuse_input_norm_quant:
+        if isinstance(hidden_states, tuple):
+            # The preceding IQ2R layer already ran this input norm.
+            pass
+        elif self.fuse_input_norm_quant:
             assert self.quant_dtype is not None
             weight = self.input_layernorm.weight
             eps = self.input_layernorm.eps
@@ -2667,6 +2675,14 @@ class DeepseekV2DecoderLayer(nn.Module):
                 residual *= 1.0 / self.routed_scaling_factor
 
         # Fully Connected
+        if iq2r_next_norm is not None:
+            emit = iq2r_next_norm.fused_quant_emit_bf16
+            q, residual, scales, bf16 = torch.ops.aiter.iq2r_moe_next_norm(
+                hidden_states.contiguous(), residual, self.post_attention_layernorm.weight,
+                self.post_attention_layernorm.eps, iq2r_next_norm.weight,
+                iq2r_next_norm.eps, self.mlp.prefix, emit,
+            )
+            return ((q, scales, bf16) if emit else (q, scales)), residual
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         hidden_states = self.mlp(hidden_states)
 
@@ -2786,6 +2802,7 @@ class DeepseekV2Model(nn.Module):
         else:
             self.norm = PPMissingLayer()
         self.aux_hidden_state_layers: tuple[int, ...] = ()
+        self._iq2r_comm_overlap = os.environ.get("ATOM_IQ2R_V5_COMM_OVERLAP", "0") == "1"
 
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], config.hidden_size
@@ -2819,6 +2836,23 @@ class DeepseekV2Model(nn.Module):
                 aux_hidden_states.append(
                     hidden_states if residual is None else hidden_states + residual
                 )
+            if (self._iq2r_comm_overlap and not self.aux_hidden_state_layers
+                    and idx + 1 < self.end_layer
+                    and isinstance(layer.mlp, DeepseekV2MoE)
+                    and layer.mlp._iq2r_prefill_add
+                    and layer.mlp._iq2r_prefill_overlap
+                    and layer.post_attention_layernorm.fused_allreduce
+                    and not layer.post_attention_layernorm.use_fused_quant
+                    and not layer.mlp.reduce_results
+                    and not self.layers[idx + 1].fuse_input_norm_quant):
+                following = self.layers[idx + 1].input_layernorm
+                if (following.fused_allreduce and following.use_fused_quant
+                        and following.quant_type.value == _IQ2R_PER_TOKEN
+                        and following.x_pad_to_multiple == 0):
+                    hidden_states, residual = layer(
+                        positions, hidden_states, residual, iq2r_next_norm=following
+                    )
+                    continue
             hidden_states, residual = layer(positions, hidden_states, residual)
 
         if not get_pp_group().is_last_rank:
