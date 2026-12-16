@@ -1047,6 +1047,10 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
             )
         self.layout = layout
         self.codebook_entries = _IQ2R_GLM53_LAYOUTS[layout]
+        self.fuse_small_router = (
+            layout == "glm53-packed-v5"
+            and os.environ.get("ATOM_IQ2R_V5_FUSED_ROUTER") == "1"
+        )
 
     def create_weights(
         self,
@@ -1333,6 +1337,57 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
             gate_fp8, gate_scale, up_fp8, up_scale, down_fp8, down_scale
         )
 
+    def try_small_router(
+        self, layer: torch.nn.Module, x: torch.Tensor, logits: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Combine native grouped top-k with decode preparation for pure TP."""
+        bias = layer.e_score_correction_bias
+        parallel = layer.moe_parallel_config
+        if (
+            not self.fuse_small_router
+            or not 2 <= len(x) <= 8
+            or parallel.pcp_merge
+            or parallel.dp_logical_ratio != 1
+            or layer.reduce_results
+            or layer.apply_router_weight_on_input
+            or layer.custom_routing_function is not None
+            or layer.balance_router_logits is not None
+            or not layer.use_grouped_topk
+            or not layer.renormalize
+            or layer.num_expert_group != 1
+            or layer.topk_group != 1
+            or layer.top_k != 8
+            or layer.scoring_func != "sigmoid"
+            or layer.shared_expert_scoring_func is not None
+            or getattr(layer, "iq2r_shared", None) is None
+            or x.dtype != torch.bfloat16
+            or not x.is_contiguous()
+            or logits.shape != (len(x), 256)
+            or logits.dtype != torch.float32
+            or not logits.is_contiguous()
+            or logits.data_ptr() % 8
+            or bias is None
+            or bias.shape != (256,)
+            or bias.dtype != torch.float32
+            or not bias.is_contiguous()
+            or bias.data_ptr() % 8
+        ):
+            return None
+
+        from aiter.iq2r_glm53 import IQ2RGlm53Router
+
+        router = IQ2RGlm53Router(
+            logits, bias, layer.routed_scaling_factor, pass_scheduled_tokens_gpu(len(x))
+        )
+        return self.apply(
+            layer=layer,
+            x=x,
+            topk_weights=torch.empty((len(x), 8), dtype=torch.float32, device=x.device),
+            topk_ids=torch.empty((len(x), 8), dtype=torch.int32, device=x.device),
+            activation=layer.activation,
+            router=router,
+        )
+
     @mark_trace(prefix="iq2r_moe", torch_compile=False)
     def apply(
         self,
@@ -1349,6 +1404,7 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
         scheduled_tokens_gpu: torch.Tensor | None = None,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        router=None,
     ) -> torch.Tensor:
         if activation != ActivationType.Silu:
             raise ValueError(f"IQ2R does not support {activation} here")
@@ -1375,6 +1431,7 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
             self._glm53_workspace(x.device),
             shared=shared,
             shared_add=shared_add,
+            **({"router": router} if router is not None else {}),
             shared_ready=shared_ready,
         )
         return output
@@ -6569,6 +6626,16 @@ class FusedMoE(torch.nn.Module):
                 shared_add=shared_add,
                 shared_ready=shared_ready,
             )
+
+        if (
+            isinstance(self.quant_method, Iq2rMoEMethod)
+            and self.quant_method.fuse_small_router
+            and shared_add is None
+            and shared_ready is None
+        ):
+            fused = self.quant_method.try_small_router(self, hidden_states, router_logits)
+            if fused is not None:
+                return fused
 
         # Simulated DP with no peers to gather from: the absent ranks' token
         # shards are stood in for locally, same as after the gather in
