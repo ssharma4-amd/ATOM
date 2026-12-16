@@ -1407,6 +1407,7 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
         router=None,
         output: torch.Tensor | None = None,
         output_order: torch.Tensor | None = None,
+        column_plan=None,
     ) -> torch.Tensor:
         if activation != ActivationType.Silu:
             raise ValueError(f"IQ2R does not support {activation} here")
@@ -1437,6 +1438,7 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
             **({"router": router} if router is not None else {}),
             shared_ready=shared_ready,
             output_order=output_order,
+            column_plan=column_plan,
         )
         return output
 

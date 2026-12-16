@@ -549,6 +549,7 @@ class QuantizationConfig:
                     os.environ.get("ATOM_IQ2R_V5_PREFILL_SHARED_ADD") == "1",
                     os.environ.get("ATOM_IQ2R_V5_PREFILL_OVERLAP") == "1",
                     os.environ.get("ATOM_IQ2R_V5_COMM_OVERLAP") == "1",
+                    os.environ.get("ATOM_IQ2R_V5_PREFILL_GRAPHS", ""),
                 )
             )
         if self.online_quant:

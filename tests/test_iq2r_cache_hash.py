@@ -17,6 +17,7 @@ from atom.config import QuantizationConfig
         ("ATOM_IQ2R_V5_PREFILL_SHARED_ADD", "0"),
         ("ATOM_IQ2R_V5_PREFILL_OVERLAP", "0"),
         ("ATOM_IQ2R_V5_COMM_OVERLAP", "0"),
+        ("ATOM_IQ2R_V5_PREFILL_GRAPHS", ""),
     ],
 )
 def test_iq2r_dispatch_hash(monkeypatch, flag, default):
@@ -29,6 +30,6 @@ def test_iq2r_dispatch_hash(monkeypatch, flag, default):
     assert baseline != plain_hash
     monkeypatch.setenv(flag, default)
     assert quant.compute_hash() == baseline
-    monkeypatch.setenv(flag, "0" if default == "1" else "1")
+    monkeypatch.setenv(flag, "8192" if default == "" else "0" if default == "1" else "1")
     assert quant.compute_hash() != baseline
     assert plain.compute_hash() == plain_hash

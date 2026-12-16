@@ -2960,7 +2960,10 @@ class DeepseekV2Model(nn.Module):
             if (self._iq2r_comm_overlap and not self.aux_hidden_state_layers
                     and idx + 1 < self.end_layer
                     and isinstance(layer.mlp, DeepseekV2MoE)
-                    and layer.mlp._iq2r_prefill_add
+                    and (layer.mlp._iq2r_prefill_add
+                         or (hasattr(layer.mlp.experts.quant_method, "tp_size")
+                             and layer.mlp.experts.quant_method.tp_size == 8
+                             and getattr(layer.mlp.experts.quant_method, "codebook_entries", None) == 64))
                     and layer.mlp._iq2r_prefill_overlap
                     and layer.post_attention_layernorm.fused_allreduce
                     and not layer.post_attention_layernorm.use_fused_quant
