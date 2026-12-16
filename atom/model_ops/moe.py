@@ -1150,11 +1150,11 @@ class Iq2rMoEMethod(FusedMoEMethodBase):
             for aux in (layer.w13_weight_scale, layer.w2_weight_scale):
                 iq2r_v2_check_codebook(aux[:, :book_bytes].view(torch.float8_e4m3fn))
         # The v5 checkpoint remains byte-packed. Reorder only the loaded
-        # TP4 gate shard. Its distinct shape lets the kernel select the
+        # TP4 or TP8 gate shard. Its distinct shape lets the kernel select the
         # signed table without a device read or an extra forward argument.
         if (
             self.codebook_entries == 64
-            and self.tp_size == 4
+            and self.tp_size in (4, 8)
             and not get_current_atom_config().load_dummy
             and os.environ.get("ATOM_IQ2R_V5_SIGNED_GATE", "0") == "1"
             and layer.w13_weight.ndim == 2
