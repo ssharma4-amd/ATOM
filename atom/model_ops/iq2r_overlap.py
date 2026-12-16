@@ -118,6 +118,50 @@ def _plan(rows, device):
     return items
 
 
+def _shared_gate_config(module, rows):
+    # The 2048-row gate/up GEMM can select split-K even when the full
+    # request uses a single FP32 accumulation chain. Use the full shape
+    # to select the block-FP8 backend before scheduling any slices.
+    from aiter.ops.gemm_op_a8w8 import AITER_CONFIGS, get_CKGEMM_config
+    from atom.utils import envs
+
+    proj = module.gate_up_proj
+    if not (
+        envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
+        and proj.quant_type == QuantType.per_1x128
+        and proj.params_dtype == dtypes.fp8
+        and proj.weight.shape == (1024, 6144)
+        and proj.weight_scale.dtype == torch.float32
+        and proj.bias is None
+        and not proj.blockscale_e8m0_scale
+        and not proj.runs_bf16
+        and proj.native_a8_group_rows is None
+    ):
+        return None
+    config = get_CKGEMM_config(
+        rows, 1024, 6144, AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE_FILE
+    )
+    if (config is not None and config["libtype"] == "flydsl"
+            and str(config["kernelName"]).startswith("flydsl_blockscale_8w_")):
+        return config
+    return None
+
+
+def _shared_slice(module, x, config):
+    from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_flydsl
+
+    proj = module.gate_up_proj
+    q, scale = proj.quant_func(
+        x, quant_dtype=proj.params_dtype, scale=getattr(proj, "input_scale", None),
+        transpose_scale=True,
+    )
+    gate_up = torch.empty((len(x), 1024), device=x.device, dtype=x.dtype)
+    gemm_a8w8_blockscale_flydsl(
+        q, proj.weight, scale, proj.weight_scale, gate_up, config, isBpreshuffled=True,
+    )
+    return module.down_proj(module.act_fn(gate_up))
+
+
 class _Pipeline:
     """One pipeline per communicator, used only by consecutive TP-only layers."""
 
@@ -125,6 +169,7 @@ class _Pipeline:
         self.comm = dc.pynccl_comm
         self.work = torch.cuda.Stream(device=device)
         self.reduce = torch.cuda.Stream(device=device, priority=-1)
+        self.shared_configs = {}
         self.plans = {}
         self.reverse = {}
         if self.comm is None or self.comm.disabled or self.comm.world_size != 4:
@@ -169,6 +214,32 @@ class _Pipeline:
                 )
             logger.info("IQ2R prefill RCCL rank %d rows %d order check %s",
                         self.comm.rank, rows, ok)
+
+    def checked_plan(self, module, rows, device):
+        plan = self.plans.get(rows)
+        if plan is None or rows in self.shared_configs:
+            return plan
+
+        # Check the entire block-FP8 shared path once per communicator
+        # and shape, including the ordinary down projection. All ranks
+        # fall back together if their runtime selects an unsupported kernel.
+        config = _shared_gate_config(module, rows)
+        valid = torch.zeros((), device=device, dtype=torch.bool)
+        if config is not None:
+            generator = torch.Generator(device=device).manual_seed(6331 + self.comm.rank)
+            x = torch.randn((rows, 6144), device=device, dtype=torch.bfloat16, generator=generator)
+            reference = module(x)
+            valid.copy_(torch.isfinite(reference).all())
+            for part, _, _ in plan:
+                actual = _shared_slice(module, x[part], config)
+                valid.logical_and_((reference[part] == actual).all())
+        ok = self.comm.all_reduce(valid.float().reshape(1)).item() == 4
+        logger.info("IQ2R prefill shared rank %d rows %d check %s", self.comm.rank, rows, ok)
+        if not ok:
+            del self.plans[rows]
+            return None
+        self.shared_configs[rows] = config
+        return plan
 
     def run(self, mlp, x, residual, post_weight, eps, plan, validate):
         from atom.model_ops.topK import rocm_aiter_grouped_topk
@@ -221,7 +292,9 @@ class _Pipeline:
                 )
                 side.wait_stream(self.work)
                 with torch.cuda.stream(side):
-                    shared = mlp.shared_experts(h)
+                    shared = _shared_slice(
+                        mlp.shared_experts, h, self.shared_configs[len(x)]
+                    )
                     shared_ready = side.record_event()
                 scores = _partial_scores(h, mlp.gate.weight, part.start, len(x))
                 scores = layer._routing_logits(h, scores)
@@ -293,7 +366,7 @@ def iq2r_moe_next_norm(
             and layer.experts.custom_routing_function is None
             and layer.experts.use_grouped_topk):
         pipeline = _pipeline(dc, x.device)
-        plan = pipeline.plans.get(len(x))
+        plan = pipeline.checked_plan(layer.shared_experts, len(x), x.device)
         if plan is not None:
             validate = os.environ.get("ATOM_IQ2R_VALIDATE_OVERLAP") == "1"
             reduced, res, debug = pipeline.run(layer, x, residual, post_weight, post_eps, plan, validate)
